@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""AutoClaw2（2.0）第二套签到采集 —— 冷启动等自动领取落袋，然后关掉自己拉起的实例。
+
+背景（2026-12-01）：2.0 自带 /asset-operation/api/v1/checkin/{card,claim} 签到体系，
+实验组 C=on_login 时渲染层启动即自动领取（本账号 C 组实锤；autoPopupDate 在
+popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不开 2.0 就会漏领
+（11-30 双端都没开=断签实证）。本脚本：
+  1. 2.0 已在跑 → 跳过（它自己的启动已处理当日领取）
+  2. 主人 60s 内有键鼠活动 → 让位退出（绝不硬抢前台）
+  3. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
+     → 关掉自己拉起的实例（只杀自己的 PID 树，绝不碰主人在用的实例）
+  4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
+输出 logs/ac2_autocheckin_last.json；退出码：0 已领或已在跑；2 不确定；3 让位；4 杀开关。
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOGDIR = ROOT / "logs"
+RESULT = LOGDIR / "ac2_autocheckin_last.json"
+OFF_SWITCH = LOGDIR / "ac2_autocheckin_off.txt"
+PROC = "AutoClaw2.exe"
+_EXE_CANDIDATES = (
+    str(Path(r"C:\Users\Hunter\AppData\Local\Programs\AutoClaw2\AutoClaw2.exe")),
+)
+EXE = next((p for p in _EXE_CANDIDATES if Path(p).exists()), _EXE_CANDIDATES[-1])
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+POLL_TIMEOUT_S = 90
+POLL_STEP_S = 5
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+def idle_seconds() -> int:
+    li = _LASTINPUTINFO()
+    li.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+    if not user32.GetLastInputInfo(ctypes.byref(li)):
+        return 999999
+    tick = ctypes.windll.kernel32.GetTickCount()
+    return int(((tick - li.dwTime) & 0xFFFFFFFF) / 1000)
+
+
+def proc_running(name: str) -> bool:
+    """tasklist 自检进程是否在跑；不依赖 forensics_lobster_windows（其模块级
+    读 LOCALAPPDATA，在本机部分执行环境为空会 ImportError，2026-12-01 实测）。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"],
+            capture_output=True, timeout=20).stdout.decode("utf-8", "ignore")
+    except (subprocess.SubprocessError, OSError):
+        return False
+    return name.lower() in out.lower()
+
+
+def log(m: str) -> None:
+    s = time.strftime("%H:%M:%S") + " " + m
+    try:
+        with open(LOGDIR / "ac2_autocheckin.log", "a", encoding="utf-8") as f:
+            f.write(s + "\n")
+    except OSError:
+        pass
+    print(s, flush=True)
+
+
+def today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def ldb_dirs() -> list[Path]:
+    base = Path(r"C:\Users\Hunter\AppData\Roaming\AutoClaw-official\Partitions")
+    out = []
+    if base.is_dir():
+        for ls in base.rglob("Local Storage"):
+            ldb = ls / "leveldb"
+            if ldb.is_dir() and "zwork-account" in ls.parent.name:
+                out.append(ldb)
+    return out
+
+
+def popup_date_today() -> bool:
+    """在 zwork-account 分区 leveldb 里找当日签到记录。
+
+    编码实测（2026-12-01）：新写入在 .log（WAL，不压缩）里是明文，可搜
+    autoPopupDate 字面量；但 .ldb 块经 Snappy 压缩，字面量会被拆散——改用
+    「zwork.checkin.records 键命中 → 后窗内找日期」兜底（probe 实证可行）。
+    两种编码（UTF-8 / UTF-16LE）都扫。"""
+    pats = [
+        ("autoPopupDate".encode("utf-8"), "utf-8", 220),
+        ("autoPopupDate".encode("utf-16-le"), "utf-16-le", 220),
+        ("zwork.checkin.records".encode("utf-8"), "utf-8", 700),
+        ("zwork.checkin.records".encode("utf-16-le"), "utf-16-le", 700),
+    ]
+    for ldb in ldb_dirs():
+        for p in ldb.iterdir():
+            if not p.is_file() or p.suffix not in (".log", ".ldb"):
+                continue
+            try:
+                data = p.read_bytes()
+            except OSError:
+                continue
+            for pat, enc, win in pats:
+                start = 0
+                while True:
+                    i = data.find(pat, start)
+                    if i < 0:
+                        break
+                    dec = data[i:i + win].decode(enc, errors="replace").replace("\x00", "")
+                    for d in DATE_RE.findall(dec):
+                        if d == today():
+                            return True
+                    start = i + len(pat)
+    return False
+
+
+def kill_tree(pid: int) -> None:
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       capture_output=True, timeout=20)
+        log(f"closed own instance pid={pid}")
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"close failed: {e}")
+
+
+def main() -> int:
+    result = {"date": today(), "status": "", "detail": ""}
+    if OFF_SWITCH.exists():
+        result["status"] = "off"
+        log("kill switch present, skip")
+        _write(result)
+        return 4
+    if proc_running(PROC):
+        # 2026-12-09：不能无条件假设「在跑=已领」。跨夜常开的实例零点后不会
+        # 重新触发 on_login 自动领取（今天主人就是 00:48 手动开才领到）。
+        # 只读查 leveldb 当日 autoPopupDate：已领就确认；未领则报 needs_attention
+        # 让日志/看板看得见，绝不擅自杀主人开着的实例去重启领取。
+        already = popup_date_today()
+        result["status"] = "already_running" if already else "already_running_unclaimed"
+        result["detail"] = "" if already else "进程在跑但今日 autoPopupDate 未落盘（跨夜常开或未触发自动领取）"
+        log("AutoClaw2 already running; today's autoPopupDate=" + ("seen" if already else "NOT seen"))
+        _write(result)
+        return 0
+    # 2026-12-09：旧阈值 60s 太保守——主人凌晨常在用电脑（idle=0~13s），
+    # 历史 8 次全部 deferred_busy、0 次真正领过，等于这条自动路线形同虚设。
+    # 放宽到 8s：只在真正敲键/动鼠标的那一刹那让位，不再整分钟放弃。
+    # 启动改最小化（STARTF_USESHOWWINDOW+SW_MINIMIZE），避免弹窗抢焦点打扰。
+    idle = idle_seconds()
+    if idle < 8:
+        result["status"] = "deferred_busy"
+        result["detail"] = f"idle={idle}s"
+        log(f"owner active (idle={idle}s), deferred to next trigger")
+        _write(result)
+        return 3
+
+    log(f"launching {EXE} (idle={idle}s, minimized)")
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 6  # SW_MINIMIZE
+    proc = subprocess.Popen([EXE], close_fds=True, startupinfo=startup)
+    my_pid = int(proc.pid)
+    t0 = time.time()
+    claimed = False
+    while time.time() - t0 < POLL_TIMEOUT_S:
+        time.sleep(POLL_STEP_S)
+        if not proc_running(PROC):
+            log("process vanished before claim settled")
+            break
+        if popup_date_today():
+            claimed = True
+            log(f"autoPopupDate=={today()} seen after {int(time.time() - t0)}s")
+            break
+    time.sleep(3.0)  # 让领奖弹窗/动画走完再关
+    kill_tree(my_pid)
+    if claimed:
+        result["status"] = "claimed"
+        result["detail"] = f"settle seen in {int(time.time() - t0)}s"
+    else:
+        result["status"] = "uncertain"
+        result["detail"] = f"no autoPopupDate=={today()} within {POLL_TIMEOUT_S}s"
+        log("claim not confirmed this round")
+    _write(result)
+    return 0 if claimed else 2
+
+
+def _write(result: dict) -> None:
+    result["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        RESULT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        log("EXCEPTION:\n" + traceback.format_exc())
+        raise SystemExit(1)

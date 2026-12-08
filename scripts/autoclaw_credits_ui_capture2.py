@@ -129,7 +129,7 @@ def _restore_scene() -> None:
 
 atexit.register(_restore_scene)
 
-FORBIDDEN = ("签到", "领取", "兑换", "充值", "购买", "立即", "确认", "提交", "删除")
+FORBIDDEN = ("签到", "领取", "兑换", "充值", "购买", "立即", "确认", "提交", "删除", "迁移")
 NUM_RE = re.compile(r"^[0-9OolI,，.]+$")
 
 
@@ -226,6 +226,18 @@ def frame_sig(lines: list[dict]) -> str:
 
 
 def main() -> int:
+    # 主人正在操作时绝不接管窗口/光标（12-02 00:10 主人反馈）。明细是全量翻页
+    # 采集，哪天没采下次成功采集会全部补齐，无损。
+    # 2026-12-09：旧阈值 45s 太保守——主人凌晨常在用电脑（idle=0~13s），
+    # 导致 2.0 的 +300 领了却采不到明细、记不进台账。放宽到 8s：只在你真正
+    # 敲键/动鼠标的那一刹那放弃，其余时间照常采集（采集内部仍有键鼠实时闸门）。
+    idle = _idle_seconds()
+    if idle < 8:
+        log(f"owner active (idle={idle}s), skip capture this round")
+        RESULT.write_text(json.dumps({"status": "busy_owner", "idle": idle, "frames": []},
+                                     ensure_ascii=False), encoding="utf-8")
+        return 5
+
     OUTDIR.mkdir(exist_ok=True)
     pids = set(proc_pids(PROC))
     if not pids:
@@ -268,6 +280,7 @@ def main() -> int:
         return lines
 
     lines = snap("g0_current")
+    g0_lines = list(lines)  # 12-01 教训：滚动回顶后 OCR 可能丢 chip 行，保留首帧候选
     joined = "".join(ln["text"] for ln in lines)
     on_credits = "积分明细" in joined or "总积分" in joined
 
@@ -283,18 +296,28 @@ def main() -> int:
         on_credits = "积分明细" in joined or "总积分" in joined
 
     if not on_credits:
-        # 从首页/聊天页进设置：点右上角余额数字（左段，避开「去购买」）
-        chip = None
-        for ln in lines:
-            t = ln["text"].strip()
-            if ln["y"] > H * 0.09 or ln["x"] < W * 0.68:
-                continue
-            if not safe(t) or not NUM_RE.match(t):
-                continue
-            digits = re.sub(r"[^0-9]", "", t.replace("，", ",").replace("O", "0").replace("o", "0"))
-            if digits.isdigit() and int(digits) > 0 and ln["w"] < W * 0.15:
-                chip = ln
-                break
+        # 从首页/聊天页进设置：点右上角余额数字（左段，避开「去购买」）。
+        # v2.1 修复（2026-12-01 no_chip 真因）：①阈值 H*0.09 在窗口 2194x1202 下=108，
+        #   chip「2,100」在 y119 被误拒（阈值按最大化 H≈1800 校准）→ 放宽到 H*0.15；
+        #   ②只在滚动回顶后的 g0b 帧找，OCR 抖动丢行即放弃 → 依次搜 g0b/g0/新鲜重试帧。
+        def find_chip(cand):
+            for ln in cand:
+                t = ln["text"].strip()
+                if ln["y"] > H * 0.15 or ln["x"] < W * 0.68:
+                    continue
+                if not safe(t) or not NUM_RE.match(t):
+                    continue
+                digits = re.sub(r"[^0-9]", "", t.replace("，", ",").replace("O", "0").replace("o", "0"))
+                if digits.isdigit() and int(digits) > 0 and ln["w"] < W * 0.15:
+                    return ln
+            return None
+
+        chip = find_chip(lines) or find_chip(g0_lines)
+        if not chip:
+            retry = snap("g0c_chip")
+            chip = find_chip(retry)
+            if chip:
+                lines = retry
         if not chip:
             log("balance chip NOT found; abort")
             RESULT.write_text(json.dumps({"status": "no_chip", "frames": frames}, ensure_ascii=False, indent=2),
@@ -327,6 +350,15 @@ def main() -> int:
     stable = 0
     no_more = False
     for rnd in range(1, 41):
+        # 2026-12-09 实时闸门：开头 idle 阈值放宽到 8s 后，采集过程（18+ 轮、
+        # 数分钟）中途主人可能回到电脑前。每轮翻页前复查，刚动键鼠就立刻收手，
+        # 写 busy_owner 让下次补齐（明细漏采无损），绝不边翻页边抢光标。
+        if _idle_seconds() < 5:
+            log(f"round {rnd}: owner back (idle<5s), abort capture; next run will refill")
+            RESULT.write_text(json.dumps(
+                {"status": "busy_owner", "idle": _idle_seconds(), "round": rnd, "frames": frames},
+                ensure_ascii=False), encoding="utf-8")
+            return 5
         wheel(X + W * 0.55, Y + H * 0.60, 12)
         lines = snap(f"g3_r{rnd:02d}")
         joined = "".join(ln["text"] for ln in lines)

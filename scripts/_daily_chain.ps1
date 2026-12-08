@@ -232,6 +232,14 @@ try {
     # 数据可能变了，才再刷一次。
     if ($fallbackRan) { & $py -u "$root\credit.py" board }
 
+    # AutoClaw2（2.0）第二套签到（2026-12-01 新增）：asset-operation 签到在渲染层
+    # 启动时自动领取（实验组 C=on_login，autoPopupDate 在 claim settle 后写），
+    # 主人当天没开 2.0 就会漏领（11-30 断签实证）。这里冷启动等领取落袋再关掉
+    # 自己拉起的实例；2.0 已在跑或主人正在用电脑就让位。只杀自己的 PID 树。
+    Set-ChainPhase "ac2_checkin" "AutoClaw2 自动签到（冷启动等领取）"
+    & $py -u "$root\scripts\ac2_autocheckin.py"
+    Write-Host ("AutoClaw2 自动签到 rc=" + $LASTEXITCODE)
+
     # AutoClaw 积分明细（2026-11-10 新增）：checkin 已把客户端杀掉，这里冷启动
     # 采集积分明细页（只读 UI 路线，只点余额数字/获得/加载更多/返回），再对账
     # 登记逐条到期时间。checkin 末尾的自动对账会因为没有当天采集先报一次失败——

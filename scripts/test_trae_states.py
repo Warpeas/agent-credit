@@ -27,7 +27,10 @@ ROOT = Path(__file__).resolve().parent.parent
 PS1 = ROOT / "scripts" / "ui_claim_trae.ps1"
 
 # ps1 里集中定义的判据正则（改了那边的名字，这里会直接报错而不是悄悄放过）
-PATTERN_VARS = ("RE_GRANTED", "RE_GRANTED2", "RE_OFFER", "RE_ALREADY", "RE_SIGNBTN")
+PATTERN_VARS = (
+    "RE_GRANTED", "RE_GRANTED2", "RE_OFFER", "RE_ALREADY", "RE_SIGNBTN",
+    "RE_CARD_OFFER", "RE_CARD_CLAIMED",  # 2026-12-09 新版「每日签到」卡片
+)
 
 # 卡片三态。lines 是 OCR 文本行；granted/offer/already 是 ps1 三个函数的期望返回值。
 SAMPLES = {
@@ -63,6 +66,32 @@ SAMPLES = {
         "granted": 0,
         "offer": 0,
         "already": True,
+    },
+    # 2026-12-09 新卡片：左侧菜单「每日签到」→ 弹出卡片「〖每日签到〕领取 100 积分」。
+    # 样本来自当日实测 OCR dump，保留「〖〕」括号识别抖动。
+    "新卡片-未签": {
+        "lines": [
+            "〖每日签到〕领取积分",        # OCR 漏掉数字（与实测一致）
+            "〖每日签到〕领取 100 积分",   # 偶尔带数字
+            "开通会员每日可领200积分",
+            "升级权益",
+            "Yina免费",
+        ],
+        "granted": 0,
+        "offer": 100,
+        "already": False,
+    },
+    "新卡片-已领": {
+        "lines": [
+            "〖每日签到〕领取 100 积分",
+            "升级权益",
+            "已领取",                      # 点击黑钮后按钮变成「已领取」
+            "Yina免费",
+        ],
+        "granted": 0,
+        "offer": 100,
+        "already": False,
+        "claimed": True,                   # 新卡片路线专属到账判据
     },
 }
 
@@ -103,10 +132,15 @@ def find_granted(lines: list[str], p: dict[str, str]) -> int:
 
 def find_offer(lines: list[str], p: dict[str, str]) -> int:
     for t in lines:
-        m = re.search(p["RE_OFFER"], t)
+        m = re.search(p["RE_OFFER"], t) or re.search(p["RE_CARD_OFFER"], t)
         if m:
             return int(m.group(1))
     return 0
+
+
+def find_card_claimed(lines: list[str], p: dict[str, str]) -> bool:
+    """新卡片路线：点击黑钮后按钮变「已领取」= 到账证据。"""
+    return any(re.search(p["RE_CARD_CLAIMED"], t) for t in lines)
 
 
 def test_already(lines: list[str], p: dict[str, str]) -> bool:
@@ -137,15 +171,20 @@ def main() -> int:
     print()
 
     failed = 0
-    print(f"{'样本':<10} {'granted':>8} {'offer':>7} {'already':>8}   结果")
+    print(f"{'样本':<14} {'granted':>8} {'offer':>7} {'already':>8} {'claimed':>8}   结果")
     for name, s in SAMPLES.items():
         lines = s["lines"]
-        got = (find_granted(lines, p), find_offer(lines, p), test_already(lines, p))
-        want = (s["granted"], s["offer"], s["already"])
+        got = (
+            find_granted(lines, p),
+            find_offer(lines, p),
+            test_already(lines, p),
+            find_card_claimed(lines, p),
+        )
+        want = (s["granted"], s["offer"], s["already"], s.get("claimed", False))
         ok = got == want
         failed += 0 if ok else 1
         flag = "ok" if ok else f"FAIL 期望 {want}"
-        print(f"{name:<10} {got[0]:>8} {got[1]:>7} {str(got[2]):>8}   {flag}")
+        print(f"{name:<14} {got[0]:>8} {got[1]:>7} {str(got[2]):>8} {str(got[3]):>8}   {flag}")
 
     btn = find_sign_button(SIGNBTN_LINES, SIGNBTN_ENTRY_Y, SIGNBTN_WIN_W, p)
     got_btn = btn[0] if btn else None

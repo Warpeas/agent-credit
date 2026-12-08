@@ -39,6 +39,29 @@ function Log($m){ $s=(Get-Date -Format "HH:mm:ss")+" "+$m; try{[System.IO.File]:
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# 2026-12-02 DPI-aware 声明（远程桌面 1.75x 缩放实锤）：
+# PowerShell 默认不是 DPI-aware，Windows 给它做 DPI 虚拟化——脚本以为窗口是
+# 2880x1800，但真实物理窗口只有 1112x584（1.75x 缩放）。SetCursorPos(50,1754)
+# 在真实物理屏幕上 y=1754 远超屏幕高度，光标根本没移到目标点（「光标被挪走」
+# 误判的根因）。声明 Per-Monitor V2 DPI-aware 后，所有 GetWindowRect / SetCursorPos /
+# WindowFromPoint 都用真实物理像素，与 PrintWindow 抓的物理帧一致，坐标体系统一。
+try {
+    # 先尝试 Per-Monitor V2（Win10 1703+），失败退回 System DPI-aware
+    $sig = @'
+[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+'@
+    $type = Add-Type -MemberDefinition $sig -Name "DpiHelper" -Namespace "Win32" -PassThru
+    $DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = [IntPtr](-4)
+    if (-not $type::SetProcessDpiAwarenessContext($DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        # 退回 System DPI-aware（Win8.1+）
+        $sig2 = @'
+[DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+'@
+        $type2 = Add-Type -MemberDefinition $sig2 -Name "ShcoreHelper" -Namespace "Win32" -PassThru
+        [void]$type2::SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    }
+} catch { }
+
 # Surface terminating errors instead of dying silently (the runner then just
 # reports a bare timeout with no clue about the real cause).
 trap {
@@ -229,7 +252,10 @@ function Wait-InputQuiet([int]$QuietMs = 320, [int]$MaxWaitMs = 20000) {
 function Test-CursorAt([int]$x, [int]$y) {
     $p = [Cap32+POINT]::new()
     if (-not [Cap32]::GetCursorPos([ref]$p)) { return $false }
-    return ($p.X -eq $x -and $p.Y -eq $y)
+    # 2026-12-02 修复：严格相等在 DPI 缩放 / 多显示器 / 光标吸附环境下必然失败——
+    # SetCursorPos 落点与目标差 1-3px 是常态（实锤 09:30 那轮「光标被挪走」全部
+    # 都是 Test-CursorAt 误判，光标根本没被挪）。改用 ±3px 容差。
+    return ([math]::Abs($p.X - $x) -le 3 -and [math]::Abs($p.Y - $y) -le 3)
 }
 
 function Wait-ForegroundIdle {
@@ -704,6 +730,23 @@ function Get-OcrLines {
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     # 保留同一帧，供像素级定位（黑底白字按钮 OCR 漏检，只能靠像素找）
     try { $script:ShotBmp = $bmp.Clone() } catch { }
+    # 2026-12-02 DPI 适配（远程桌面虚拟屏 vs 物理屏混用坐标实锤）：
+    # Bitmap 用逻辑 winW/winH 创建，但 PrintWindow 对 Per-Monitor V2 DPI-aware 进程
+    # （Trae CN）会输出物理像素帧——所以 bmp.Width 实际是物理宽度。OCR 在物理帧上
+    # 检测出的坐标 = 物理像素；要给 SetCursorPos / WindowFromPoint（屏幕逻辑坐标）
+    # 用时必须除以 dpiScale。msg/PostMessage 路径用客户端坐标（也是物理），不受影响。
+    try {
+        if ($bmp.Width -gt 0 -and $bmp.Height -gt 0 -and $winW -gt 0 -and $winH -gt 0) {
+            $script:DpiScaleX = $bmp.Width / $winW
+            $script:DpiScaleY = $bmp.Height / $winH
+            # 阈值 0.9 / 1.1：缩放比恰为 1 时不动；过大/过小说明取到怪帧，置 1 不换算。
+            if ($script:DpiScaleX -lt 0.9 -or $script:DpiScaleX -gt 1.1) {
+                [void](Log ("step: DPI scale=" + [math]::Round($script:DpiScaleX,3) + "x" + [math]::Round($script:DpiScaleY,3) + " (phys " + $bmp.Width + "x" + $bmp.Height + " vs logical " + $winW + "x" + $winH + ")"))
+            } else {
+                $script:DpiScaleX = 1.0; $script:DpiScaleY = 1.0
+            }
+        }
+    } catch { }
     $bmp.Dispose()
     $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
     $writer = New-Object Windows.Storage.Streams.DataWriter($stream.GetOutputStreamAt(0))
@@ -825,7 +868,7 @@ function Get-RowBg([System.Drawing.Bitmap]$bmp, [int]$yy, [int]$x0, [int]$x1) {
     return $bestB
 }
 
-function Find-ButtonPill([int]$rowY, [int]$x0, [int]$x1) {
+function Find-ButtonPill([int]$rowY, [int]$x0, [int]$x1, [int]$MaxLen = 260) {
     try {
         if ($x1 -gt $winW) { $x1 = $winW - 1 }
         if ($x0 -lt 0) { $x0 = 0 }
@@ -856,13 +899,13 @@ function Find-ButtonPill([int]$rowY, [int]$x0, [int]$x1) {
                 if ($on -and $runStart -lt 0) { $runStart = $x }
                 if (-not $on -and $runStart -ge 0) {
                     $len = $x - $runStart
-                    if ($len -ge 40 -and $len -le 260) { $best = Add-PillCandidate $best $runStart $len $yy $bg $rowY }
+                    if ($len -ge 40 -and $len -le $MaxLen) { $best = Add-PillCandidate $best $runStart $len $yy $bg $rowY }
                     $runStart = -1
                 }
             }
             if ($runStart -ge 0) {
                 $len = $x1 - $runStart
-                if ($len -ge 40 -and $len -le 260) { $best = Add-PillCandidate $best $runStart $len $yy $bg $rowY }
+                if ($len -ge 40 -and $len -le $MaxLen) { $best = Add-PillCandidate $best $runStart $len $yy $bg $rowY }
             }
             if ([Math]::Abs($yy - $rowY) -lt 7) {
                 $samples = New-Object System.Collections.ArrayList
@@ -927,6 +970,9 @@ function Find-Balance($lines) {
 $RE_GRANTED  = '已\s*获\s*得\s*(\d+)\s*积分'
 $RE_GRANTED2 = '获\s*得\s*(\d+)\s*积分'
 $RE_OFFER    = '每日领\s*(\d+)\s*积分'
+# 2026-12-09 新卡片：标题「〖每日签到〕领取 100 积分」（积分数字在「领取」后）
+$RE_CARD_OFFER   = '每日签到.{0,4}领\s*取\s*(\d+)\s*积分'
+$RE_CARD_CLAIMED = '^\s*已\s*领\s*取\s*$'
 $RE_ALREADY  = '升级会员立即获得|立即升级'
 $RE_SIGNBTN  = '^签到$'
 
@@ -955,6 +1001,7 @@ function Find-OfferAmount($lines) {
     foreach ($l in $lines) {
         if (-not $l.text) { continue }
         $m = [regex]::Match($l.text, $RE_OFFER)
+        if (-not $m.Success) { $m = [regex]::Match($l.text, $RE_CARD_OFFER) }
         if ($m.Success) {
             $v = 0
             if ([int]::TryParse($m.Groups[1].Value, [ref]$v)) { return $v }
@@ -1054,8 +1101,12 @@ function Send-SynthMouse([int]$ax, [int]$ay, [switch]$HoverOnly) {
     # 零屏幕暴露）。坐标一律按窗口**当前**位置换算：非屏外模式等同于原逻辑。
     $cr = New-Object Cap32+RECT
     [Cap32]::GetWindowRect($hwnd, [ref]$cr) | Out-Null
-    $sx = $cr.Left + $ax
-    $sy = $cr.Top + $ay
+    # 2026-12-02 DPI 适配：$ax/$ay 是 OCR 物理像素，$cr.Left/$cr.Top 是屏幕逻辑。
+    # WindowFromPoint / ScreenToClient 都吃屏幕逻辑坐标——先把物理 ax/ay 除以 DpiScale。
+    $dsx = if ($script:DpiScaleX) { $script:DpiScaleX } else { 1.0 }
+    $dsy = if ($script:DpiScaleY) { $script:DpiScaleY } else { 1.0 }
+    $sx = $cr.Left + [int]($ax / $dsx)
+    $sy = $cr.Top + [int]($ay / $dsy)
 
     # Resolve the deepest child window under the point: with Electron/CEF the
     # top-level window only forwards input, the renderer child is what really
@@ -1195,12 +1246,23 @@ function BringBack-Click([int]$ax, [int]$ay) {
     # 不抢焦点，曝光仍 ~100ms），点完立刻降回。反遮挡检查保留——raise 后顶层
     # 必是本进程，过得了 Test-ClickVisible。
     foreach ($s in $spots) {
+        # 2026-12-02 修复：最大化窗口 SetWindowPos 移动无效——必须先 SW_RESTORE
+        # 取消最大化，否则窗口还停在屏外/最大化位置，Test-ClickVisible 永远报遮挡。
+        if ([Cap32]::IsZoomed($hwnd)) {
+            [Cap32]::ShowWindow($hwnd, 9) | Out-Null  # SW_RESTORE
+            Start-Sleep -Milliseconds 200
+        }
         [Cap32]::SetWindowPos($hwnd, $script:HWND_TOPMOST, $s[0], $s[1], 0, 0, 0x0011) | Out-Null
         Start-Sleep -Milliseconds 300
-        $cx = $s[0] + $ax
-        $cy = $s[1] + $ay
+        # 2026-12-02 DPI 适配：$ax/$ay 是 OCR 物理像素，$s[0]/$s[1] 是窗口逻辑位置。
+        # WindowFromPoint / Test-ClickVisible 用屏幕逻辑坐标——必须把物理 ax/ay 除以
+        # DpiScale 转成逻辑坐标再加到 spot 上，否则远程桌面 150% 缩放下点到屏幕外。
+        $dsx = if ($script:DpiScaleX) { $script:DpiScaleX } else { 1.0 }
+        $dsy = if ($script:DpiScaleY) { $script:DpiScaleY } else { 1.0 }
+        $cx = $s[0] + [int]($ax / $dsx)
+        $cy = $s[1] + [int]($ay / $dsy)
         if (Test-ClickVisible $cx $cy) { $placed = $true; break }
-        Log ("bringback: spot " + $s[0] + "," + $s[1] + " 被遮挡")
+        Log ("bringback: spot " + $s[0] + "," + $s[1] + " 被遮挡 (logical target " + $cx + "," + $cy + " from phys " + $ax + "," + $ay + ")")
     }
     if (-not $placed) {
         Log "bringback: 两个点击位都被遮挡，跳过真实点击"
@@ -1270,8 +1332,16 @@ function BringBack-Click([int]$ax, [int]$ay) {
 function Click-At([int]$ax, [int]$ay, [switch]$SkipSynth) {
     $cr = New-Object Cap32+RECT
     [Cap32]::GetWindowRect($hwnd, [ref]$cr) | Out-Null
-    $sx = $cr.Left + $ax
-    $sy = $cr.Top + $ay
+    # 2026-12-02 DPI 适配：$ax/$ay 是 OCR 物理像素（来自 PrintWindow 物理帧），
+    # $cr.Left/$cr.Top 是屏幕逻辑像素。两者相加前必须把物理 ax/ay 除以 DpiScale
+    # 转成逻辑坐标——否则远程桌面（DPI 150%）下 SetCursorPos 点到屏幕外。
+    # msg/UIA 路径（Send-SynthMouse / Invoke-AtPoint）用客户端坐标（物理），不受影响。
+    $dsx = if ($script:DpiScaleX) { $script:DpiScaleX } else { 1.0 }
+    $dsy = if ($script:DpiScaleY) { $script:DpiScaleY } else { 1.0 }
+    $axLog = [int]($ax / $dsx)
+    $ayLog = [int]($ay / $dsy)
+    $sx = $cr.Left + $axLog
+    $sy = $cr.Top + $ayLog
 
     # 1) If we already own the foreground, use REAL input injection. Synthetic
     #    messages opened the account menu but never triggered the dark button;
@@ -1502,8 +1572,10 @@ function Save-Shot($tag) {
     } catch { }
 }
 
-$clickWords  = @("每日领", "签到", "Check in", "Check-in", "Checkin")
-$claimWords  = @("已签到", "已领", "今日已签", "Checked in", "Checked-in")
+# 2026-12-09：菜单入口文案由「每日领N积分」改为「每日签到」（左侧菜单项 @106,438）。
+# 「每日签到」放在「签到」前，优先精确命中新入口（Find-WordHit 需整行精确）。
+$clickWords  = @("每日领", "每日签到", "签到", "Check in", "Check-in", "Checkin")
+$claimWords  = @("已签到", "已领", "今日已签", "已获得", "Checked in", "Checked-in")
 
 # 2026-10-15：加 $xMax 区域限制。已签词（「今日已签」等）在左下角卡片/账户菜单，
 # 恒在左侧栏；聊天面板里的对话文本（可能正好在讨论「已签」）在全窗口匹配下会
@@ -1553,13 +1625,17 @@ function Find-EntryWord($lines, [string[]]$needles) {
         # 会在首页就被误判成入口 -> 脚本跳过「点头像开菜单」直接点错地方。
         # 「每日领」是菜单独有的强特征，永远优先采信；其余 needle 只有在账户
         # 菜单确实展开时才认。
-        if ($n -ne "每日领" -and -not $menuOpen) { continue }
+        if ($n -ne "每日领" -and $n -ne "每日签到" -and -not $menuOpen) { continue }
         # 2026-10-25：菜单展开也不够——聊天侧栏的任务标题「检查今日签到情况」
         # 在 x<30% 且含「签到」，被当成入口点了 4 次（@850,167 等），全部落在
         # 对话标题上，余额一分没动。入口只可能是「每日领」行，或**独立短词**
         # 签到 / Check in；长句一律不认。
-        if ($n -ne "每日领" -and
+        # 2026-12-09：新菜单入口文案改为「每日签到」（精确 4 字，@106,438），
+        # 不再是「每日领N积分」。允许它作为入口 needle，但仍是精确整行匹配，
+        # 「每日签到赚积分」这类 banner 长句不会误命中。
+        if ($n -ne "每日领" -and $n -ne "每日签到" -and
             $h.text -notmatch '^\s*(签到|立即签到|Check\s*-?\s*in|Checkin)\s*$') { continue }
+        if ($n -eq "每日签到" -and $h.text -notmatch '^\s*每日签到\s*$') { continue }
         return $h
     }
     return $null
@@ -1567,6 +1643,83 @@ function Find-EntryWord($lines, [string[]]$needles) {
 
 function New-TraeClaimResult([string]$Status, [string]$Detail, [int]$Amount = 0) {
     return [pscustomobject]@{ Status = $Status; Detail = $Detail; Amount = $Amount }
+}
+
+# ── 2026-12-09：新版「每日签到卡片」路线 ────────────────────────────────────────
+# 入口从旧「每日领N积分」变成左侧菜单项「每日签到」(@106,438)。点它不是直接签到，
+# 而是弹出一张卡片：“〖每日签到〕领取 100 积分 / 开通会员每日可领200积分 …
+# [升级权益] [签到]”。黑钮在世界坐标 x≈308-550 y≈1086-1139 (2196x1280 窗口)，
+# OCR 漏检（黑底白字），只能靠 Find-ButtonPill 像素扫描。点击后按钮变「已领取」。
+# 该路线独立成函数：$lines 是点入口前抓的帧，$entry 是「每日签到」入口行。
+function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
+    $tag = "dailycard"
+    $winW = $W; $winH = $H   # 供 Find-ButtonPill/Get-RowBg 读取（它们引用脚本作用域名）
+    # 1) 点入口行中心，打开卡片
+    $ex = $entry.x + [int]($entry.w / 2)
+    $ey = $entry.y + [int]($entry.h / 2)
+    [void](Log ("step: [" + $tag + "] 点「每日签到」入口 @" + $ex + "," + $ey))
+    [void](Click-At $ex $ey -SkipSynth)
+    Start-Sleep -Seconds 3
+
+    # 2) 确认卡片标题出现，取标题 y；标题「每日签到」行本身稳定可见
+    $card = $null
+    foreach ($l in @(Get-OcrLines)) {
+        if ($l.text -match '每日签到.{0,4}领取' -or $l.text -match '每日签到') {
+            $card = $l; break
+        }
+    }
+    if (-not $card) {
+        return New-TraeClaimResult 'pending' '点「每日签到」后未出现签到卡片标题，无法继续（新卡片路线）'
+    }
+    $cardY = $card.y
+    $offer = Find-OfferAmount @(Get-OcrLines)
+    [void](Log ("step: [" + $tag + "] 卡片已弹出 titleY=" + $cardY + " offer=" + $offer))
+
+    # 3) 像素扫描找黑钮：标题行下方 30~180px、卡片所在的左半窗口。
+    #    先 hover 触发渲染（hide/show），再扫；用 Find-ButtonPill 的对比色机制。
+    if ($Offscreen) {
+        Send-SynthMouse ($ex + 60) ($cardY + 120) -HoverOnly | Out-Null
+    }
+    Start-Sleep -Milliseconds 600
+    $x0 = [int]($winW * 0.02)
+    $x1 = [int]($winW * 0.30)
+    $btn = $null
+    # MaxLen=320：新卡片黑钮实测长 ~285px（含抗锯齿边缘），旧上限 260 会把它
+    # 判为超长丢弃、转而选中左侧「升级权益」按钮（~110px）——2026-12-09 实锤。
+    foreach ($dy in @(140, 110, 170, 80)) {
+        $btn = Find-ButtonPill ($cardY + $dy) $x0 $x1 320
+        if ($btn) { break }
+    }
+    if (-not $btn) {
+        Dump-Ocr @(Get-OcrLines) "trae-dailycard-nobtn"
+        return New-TraeClaimResult 'pending' '签到卡片已弹出但「签到」黑钮像素扫描未命中（新卡片路线，不盲点）'
+    }
+    $bx2 = [int]$btn.x
+    $by2 = [int]$btn.y
+    [void](Log ("step: [" + $tag + "] 黑钮像素定位 @" + $bx2 + "," + $by2 + " len=" + $btn.len))
+
+    # 4) 点黑钮后复核：优先「已领取」新出现，其次 granted，最后余额差
+    [void](Click-At $bx2 $by2 -SkipSynth)
+    foreach ($i in 1..3) {
+        Start-Sleep -Seconds 2
+        $after = @(Get-OcrLines)
+        Dump-Ocr $after ("trae-dailycard-after-" + $i)
+        $g = Find-Granted $after
+        if ($g -gt 0) {
+            return New-TraeClaimResult 'ok' ("签到成功（已获得 " + $g + " 积分）[granted] " + $g) $g
+        }
+        foreach ($l in $after) {
+            if ($l.text -match $RE_CARD_CLAIMED) {
+                $amt = if ($offer -gt 0) { $offer } else { 100 }
+                return New-TraeClaimResult 'ok' ("签到成功（按钮变「已领取」）[granted] " + $amt) $amt
+            }
+        }
+        $b1 = Find-Balance $after
+        if ($offer -gt 0 -and $b1 -ge 0 -and $b0 -ge 0 -and $b1 -gt $b0) {
+            return New-TraeClaimResult 'ok' ("签到成功（余额 $b0 -> $b1）[granted] " + ($b1 - $b0)) ($b1 - $b0)
+        }
+    }
+    return New-TraeClaimResult 'pending' '已点击黑钮但未捕获到账反馈（既无「已领取」也无 granted/余额差）'
 }
 
 # 单窗口签到主流程。函数只返回一个结果对象；Out-Json/exit 由最外层候选循环统一收尾。
@@ -1867,6 +2020,14 @@ if ($Explore) {
     return New-TraeClaimResult 'explore' ("菜单已抓取，入口候选: " + $entry.text + " @ " + ($entry.x + [int]($entry.w / 2)) + "," + ($entry.y + [int]($entry.h / 2)))
 }
 
+# 2026-12-09 新入口分流：菜单项「每日签到」是「打开签到卡片」，不是旧版
+# 「每日领N积分 + 右侧黑钮」同页结构。交给专用函数处理整条卡片路线。
+if ($entry.text -match '^\s*每日签到\s*$') {
+    $balBefore = Find-TopBalance $lines
+    if ($balBefore -lt 0) { $balBefore = Find-Balance $lines }
+    return Invoke-DailyCardClaim $lines $entry $winW $winH $balBefore
+}
+
 if ($claimed -and -not $entry) {
     # 2026-10-24：这里原来是无条件 `if ($claimed) { Out-Json "already" }`，而且优先于
     # 入口点击——只要左侧有「已签到」就直接收工，一个像素都没点。
@@ -1915,11 +2076,20 @@ foreach ($l in $lines) {
         if ($r -gt $menuRight) { $menuRight = $r }
     }
 }
-# 2026-11-23：IDE 右侧菜单场景（menuXMax>0.5W 即判定）——「签到」黑钮在入口行
-# **下方 ~108px**（10-13 实测布局），且 OCR 漏检黑底按钮、药丸扫描区间也失配。
-# 改纵向试探：by+108 起步、横向 ±50 抖动；余额判据切 Find-TopBalance（菜单开着
-# 时右上「✦ 1,477」仍可见——dump 实锤 @1430,108）。
-$ideMenuVertical = ($menuOpenNow -and $menuXMax -gt [int]($winW * 0.5))
+# 2026-12-02 修复（今早 pending 根因）：旧判据 `menuOpen AND menuXMax>0.5W` 是错的——
+# menuOpen 时 menuXMax 被强制放宽到 0.75W（为右侧菜单入口让 x 通道），所以**任何**
+# 左侧 SOLO 菜单（入口 x=64）都会被误判成 IDE 右侧菜单，进入盲点禁用分支直接 pending。
+# 正确判据：**入口行本身的 x** 是否在右侧（>0.45W）——菜单位置看入口文字落点，
+# 不是看 menuXMax 的几何阈值。同时把「邀好友」y 坐标作为安全上界传给药丸扫描。
+$ideMenuVertical = ($menuOpenNow -and $entry.x -gt [int]($winW * 0.45))
+# 「邀好友得积分」行 y：药丸扫描的安全上界（entry.y + 90 内如果碰到它就停）。
+# 今早 OCR 实测「茁邀请好友得积分+汉堡券」@66,1047，entry「每日领1佣积分」@64,930，
+# 相差 117px；按钮该落在 [entry.y+30, entry.y+80] 区间。
+$inviteY = -1
+foreach ($l in $lines) {
+    if (-not $l.text) { continue }
+    if ($l.text -match '邀请好友|邀好友|汉堡券') { $inviteY = $l.y; break }
+}
 
 # 「签到」按钮 OCR 整行漏检，靠像素扫描在入口行右侧找对比色药丸，
 # 命中后以它为主点击点（比按偏移猜可靠得多）。
@@ -1957,12 +2127,32 @@ if ($entry.card) {
     $offsets = @(0)
     [void](Log ("step: 卡片路线签到按钮已定位 @" + $bx + "," + $by))
 } elseif ($ideMenuVertical) {
-    # 2026-11-23 10:22 实锤：盲点菜单项误触「邀好友得积分+汉堡券」@1153,348（与
-    # 试探基线 377 仅差 29px），连开数个邀好友活动网页。「签到」黑钮坐标未像素定位
-    # 前禁用菜单盲点——防御性 pending，按钮位置由深夜探针（菜单开+截图）定位后恢复。
-    [void](Log "step: IDE 菜单已展开但「签到」黑钮坐标未定位，禁用盲点（防误触邀好友链接）")
-    $peekM2 = ($lines | Select-Object -First 12 | ForEach-Object { $_.text }) -join "/"
-    return New-TraeClaimResult 'pending' ("头像菜单已展开但「签到」黑钮坐标未定位（盲点已实锤误触邀好友链接，待像素定位后恢复）；页面: " + $peekM2)
+    # 2026-12-02 修复（今早 pending 根因）：旧版直接 pending 返回、禁用盲点——
+    # 但右侧菜单「签到」黑钮的位置是**完全可预测**的：入口行下方 ~108px、
+    # 菜单右缘内侧 ~60px。先用 Find-ButtonPill 像素扫描定位（与 SOLO 同套机制），
+    # 扫不到才降级 pending；不再盲目 4 次 offset 轮换（旧盲点误触邀好友的根源）。
+    [void](Log "step: IDE 右侧菜单场景，像素扫描「签到」黑钮")
+    $btn = Find-ButtonPill $by ([int]([int]$bx + 40)) $x1
+    if ($btn) {
+        # 安全闸门：扫到的药丸 y 不能越过「邀好友」行（防止药丸扫描扫到邀请链接区）
+        if ($inviteY -gt 0 -and $btn.y -gt ($inviteY - 20)) {
+            [void](Log ("step: 药丸 y=" + $btn.y + " 越过邀好友行 y=" + $inviteY + "，拒绝点击"))
+            $btn = $null
+        }
+    }
+    if ($btn) {
+        $by = $btn.y
+        $offsets = @([int]($btn.x - $bx))
+        [void](Log ("step: 右侧菜单「签到」黑钮像素定位 @" + $btn.x + "," + $btn.y + " len=" + $btn.len))
+        try {
+            $ln = "$(Get-Date -Format HH:mm:ss) rightMenuPill x=$($btn.x) y=$($btn.y) len=$($btn.len) entryX=$bx entryY=$($entry.y) inviteY=$inviteY bal0=$bal0`n"
+            [System.IO.File]::AppendAllText("$PSScriptRoot\..\logs\_clickmode.txt", $ln)
+        } catch { }
+    } else {
+        [void](Log "step: 右侧菜单「签到」黑钮像素扫描未命中，pending（不再盲点）")
+        $peekM2 = ($lines | Select-Object -First 12 | ForEach-Object { $_.text }) -join "/"
+        return New-TraeClaimResult 'pending' ("头像菜单已展开但「签到」黑钮像素扫描未命中（盲点已实锤误触邀好友链接，禁止盲点）；页面: " + $peekM2)
+    }
 } else {
     $btnLine = Find-SignButton $lines $entry.y
     if ($btnLine) {
@@ -1977,6 +2167,11 @@ if ($entry.card) {
     }
     else {
         $btn = Find-ButtonPill $by ([int]([int]$bx + 40)) $x1
+        # 2026-12-02 安全闸门：药丸 y 越过「邀好友」行 = 扫到邀请链接区，弃用。
+        if ($btn -and $inviteY -gt 0 -and $btn.y -gt ($inviteY - 20)) {
+            [void](Log ("step: SOLO 药丸 y=" + $btn.y + " 越过邀好友行 y=" + $inviteY + "，弃用"))
+            $btn = $null
+        }
         if ($btn) {
             $d0 = [int]($btn.x - [int]$bx)
             $dm = $d0 - 40

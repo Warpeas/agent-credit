@@ -35,6 +35,28 @@ QODERCN_PROCESS = "Qoder CN"
 
 PS = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass"]
 
+
+def _strip_double_bom(path: Path) -> int:
+    """2026-12-02：ui_claim_trae.ps1 两次被外部改坏（疑似 Trae IDE 热退出缓冲
+    恢复，冷启动后 13 秒内重写，工作区 blob 两次同为 685a42d）——双重 BOM 使
+    param 不再是首语句，解析报「赋值表达式无效」，签到 pending。每次领取前剥
+    掉多余 BOM 只保留一个，外部再坏也会在下一次尝试前被修掉。返回 BOM 个数。"""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return 0
+    n = 0
+    while data[:3] == b"\xef\xbb\xbf":
+        data = data[3:]
+        n += 1
+    if n > 1:
+        try:
+            path.write_bytes(b"\xef\xbb\xbf" + data)
+        except OSError:
+            pass
+    return n
+
+
 DEFAULT_CLICK = ("签到", "立即签到", "立即领取", "打卡")
 DEFAULT_ALREADY = ("已签到", "今日已签", "已领取", "已打卡")
 DEFAULT_SUCCESS = ("签到成功", "领取成功", "打卡成功", "连续签到")
@@ -262,6 +284,7 @@ def _claim_trae() -> tuple[bool, str]:
     """
     if not SCRIPT_TRAE_OCR.is_file():
         return False, f"缺少 {SCRIPT_TRAE_OCR}"
+    _strip_double_bom(SCRIPT_TRAE_OCR)
 
     # exe 由 Python 侧探好再显式传给 ps1：ps1 自己在计划任务上下文里推导会拿到
     # 空值（10-12 00:01 那轮就是这样 —— 客户端没拉起，白等 90s 后报 pending）。
@@ -618,6 +641,12 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
         return False, "未找到小浣熊客户端"
     recipe = RECIPES["xiaohuanxiong"]
     launched = False
+    # 2026-12-08：launch() 前记录存量同名 PID，签成功后只杀「本次新拉起的差集」
+    # （主人开着的实例绝不碰）。此前这条路线签完没有任何收尾——launch 拉起的
+    # 客户端会一直赖在桌面；ps1 侧 Close-OwnInstance 只清理「a11y 自愈重启」
+    # 拉起的实例（restartedProcId=-1 时一律不杀），冷启动场景无人善后。
+    # 现与 Qoder/Trae/LobsterAI/MonkeyCode 的收尾约定对齐：成功即关。
+    pids_before = _proc_pids(recipe["process"])
     if not _has_main_window(recipe["process"]):
         launch("xiaohuanxiong")
         launched = True
@@ -633,6 +662,15 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
     if rc is None:
         return False, "小浣熊积分详情核对超时"
     ok, detail = _read_result(result_path)
+    if ok and launched:
+        fresh = _proc_pids(recipe["process"]) - pids_before
+        if fresh:
+            _kill_tree(fresh)
+            detail += "；已关闭本次启动的客户端"
+        else:
+            # 差集为空=ps1 自愈场景已自行清理，或枚举失败。绝不按映像名兜底
+            # （会误杀宿主 Box-Agent 的常驻 MCP 服务与主人在用的实例）。
+            trace.note("小浣熊收尾：差集为空（ps1 已自清或枚举失败），跳过")
     return ok, (f"已启动客户端；{detail}" if launched else detail)
 
 

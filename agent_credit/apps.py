@@ -126,6 +126,11 @@ def launch(account_id: str) -> Path:
         # Medium，派生子进程继承），等效于开始菜单启动。仅限 qodercn——其他客户
         # 端（LobsterAI/Trae/AutoClaw）在 High 下实测正常。
         subprocess.Popen(["explorer.exe", str(exe)])
+    elif account_id == "xiaohuanxiong":
+        # 2026-12-02：客户端新版渲染层默认不建无障碍树（UIA 只剩外壳 Pane，
+        # 「可用积分」入口消失，当日首测 0 元素）。带该参数启动恢复 UIA 树，
+        # ui_claim_xiaohuanxiong.ps1 的 UIA 路线才可用。
+        subprocess.Popen([str(exe), "--force-renderer-accessibility"])
     else:
         os.startfile(str(exe))
     return exe

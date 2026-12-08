@@ -620,7 +620,27 @@ def _apply_sync_payload(
         result = ledger.sync_detail(data, acc["id"], payload["detail"], on)
         return {**result, "mode": "detail"}
     if isinstance(payload.get("grants"), list):
-        result = ledger.sync_grants(data, acc["id"], payload["grants"], on)
+        # 2026-12-02 空载荷保护：credits_command 在登录态失效 / dump 抓到空白帧时会
+        # 返回 total=0 + grants=[]——这是查询失败，不是「服务端真的余额为 0」。
+        # sync_grants 会把旧条目 remaining 全部置零，空 grants 就直接清账（今早实锤：
+        # Trae 余额从 2769 被清成 0，只能手动 set-balance 救回）。
+        # 判据：grants 列表里没有任何 remain>0 的条目，且 total 缺失或 ≤0 → 视为失败。
+        grants = payload["grants"]
+        total = payload.get("total")
+        valid = [g for g in grants
+                 if isinstance(g, dict)
+                 and isinstance(g.get("remain"), (int, float))
+                 and not isinstance(g.get("remain"), bool)
+                 and g["remain"] > 0]
+        total_zero = (not isinstance(total, (int, float))
+                      or isinstance(total, bool)
+                      or total <= 0)
+        if not valid and total_zero:
+            before = ledger.remaining(data, acc["id"], on)
+            raise ValueError(
+                f"对账载荷为空（grants={len(grants)} 条有效 0、total={total}）——"
+                f"疑似登录态失效或 dump 抓空帧，拒绝清账（当前账面 {before}）")
+        result = ledger.sync_grants(data, acc["id"], grants, on)
         return {**result, "mode": "grants"}
     if payload.get("reconcile") and isinstance(payload.get("total"), (int, float)) \
             and not isinstance(payload.get("total"), bool):
@@ -628,7 +648,13 @@ def _apply_sync_payload(
         return {**result, "mode": "reconcile"}
     balance = payload.get("balance")
     if isinstance(balance, (int, float)) and not isinstance(balance, bool):
+        # 2026-12-02 空载荷保护：status_command 在登录态失效时也会返回 balance=0
+        # （把失败当真值）。balance=0 且当前账面有余额 → 拒绝清账。
         before = ledger.remaining(data, acc["id"], on)
+        if balance <= 0 and before > 0:
+            raise ValueError(
+                f"对账载荷 balance={balance}（当前账面 {before}）——"
+                f"疑似登录态失效，拒绝清账")
         _zero_entries(data, acc["id"])
         if balance > 0:
             ledger.grant(data, acc["id"], int(balance + 0.5), "snapshot", on)

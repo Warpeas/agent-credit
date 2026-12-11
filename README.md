@@ -260,6 +260,8 @@ credit.cmd record workbuddy used 50
 credit.cmd board
 credit.cmd sync
 credit.cmd credits workbuddy
+credit.cmd wb-check-update
+credit.cmd wb-pin --tag v1.8.8
 ```
 
 或：`python credit.py status`
@@ -284,6 +286,32 @@ python scripts\test_catalog_yaml.py
 - **双引号标量里的裸 `"`**：pyyaml 报 `expected <block end>`，`yaml_lite` 可能静默截断
 - `yaml_lite` 解析结果里 accounts / calendar / validity_audit 是否齐全
 - pyyaml 能否解析（两个解析器都过才算安全）
+
+## WorkBuddy 签到脚本的版本管理
+
+WorkBuddy 是台账里**唯一走社区脚本直签**的账户：`catalog.yaml` 里
+`claim_mode: external`，签到和对账都压在 vendored 的
+`vendor/workbuddy-auto-signin/signin.py`（上游 `88lin/workbuddy-auto-signin`）上，
+`agent_credit/wb_credits.py` 复用它的凭据解密机制。这份拷贝是**静态 vendored**、
+不自动更新——2026-12-11 WorkBuddy 客户端升到 5.12.x 改了安装布局（主程序挪到
+`versions/<版本>/WorkBuddy-app.exe`），旧脚本报 `HELPER_PROTOCOL`，但因为没有
+版本感知，我们无从知道「该更新了」，只能靠人翻社区才发现 v1.8.5+ 有修复。
+
+为了消除这种「盲」，加了两个轻量命令（只读上游、绝不自动改写 vendor 脚本）：
+
+```bat
+credit.cmd wb-check-update            :: 比对 pin 与上游 main / 最新 release，报是否落后
+credit.cmd wb-pin --tag v1.8.8        :: 升级 vendor 脚本后，登记当前对应的上游版本
+```
+
+- `wb-check-update` 退出码：`0`=已是最新，`10`=有更新，`2`=无法判断（未 pin 或网络失败）。
+  可挂进计划任务或 CI，落后时主动告警。
+- 升级仍是**手动**动作：更新 `vendor/workbuddy-auto-signin/signin.py` 后，
+  跑一次 `wb-pin` 把新版本写进 `data/wb_vendor_pin.json`，之后 `wb-check-update`
+  才有准确的「落后几个提交」基线。
+- pin 到具体 tag 用 `wb-pin --ref v1.8.5`；不带 `--ref` 默认取上游 `main` 的 HEAD。
+  注意 tag 指向的是发布时快照，main 上同一 tag 之后可能还有提交——
+  从 main 直接下载升级的就 pin 到 main HEAD 最准确。
 
 ## 积分余额看板
 

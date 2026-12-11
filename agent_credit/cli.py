@@ -24,6 +24,7 @@ from . import qodercn_credits
 from .apps import launch
 from .catalog import accounts, find_account
 from .doctor import format_report, report
+from . import wb_vendor_pin
 from .recommend import format_recommend, recommend
 
 
@@ -383,6 +384,62 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_wb_check_update(_args: argparse.Namespace) -> int:
+    """检查 vendored WorkBuddy 签到脚本是否落后上游（方向 A：轻量，只读不升级）。"""
+    report_ = wb_vendor_pin.check_update()
+    print(wb_vendor_pin.format_report(report_))
+    # 有更新 → 退出码 10，方便脚本/计划任务判断；无更新 0；无法判断 2。
+    if report_.get("update_available") is True:
+        return 10
+    if report_.get("update_available") is False:
+        return 0
+    return 2
+
+
+def cmd_wb_pin(args: argparse.Namespace) -> int:
+    """登记当前 vendored signin.py 对应的上游 commit/tag（升级后手动跑一次）。"""
+    ref = args.ref
+    tag = args.tag
+    sha: str | None = None
+    src = ""
+    if ref:
+        try:
+            info = wb_vendor_pin.fetch_commit_at(ref)
+        except Exception as exc:  # 网络/解析失败：给出可读提示，不让命令崩栈
+            print(f"取上游 ref `{ref}` 失败：{exc}", file=sys.stderr)
+            return 1
+        if not info:
+            print(f"上游没有 ref `{ref}` 上 signin.py 的提交记录", file=sys.stderr)
+            return 1
+        sha, src = info["sha"], f"ref={ref}"
+        if not tag:
+            tag = ref if ref.startswith("v") else None
+    else:
+        # 不带 ref：用上游 main 最新 commit 作为指纹
+        try:
+            head = wb_vendor_pin.fetch_head_commit()
+        except Exception as exc:
+            print(f"取上游 main 失败：{exc}", file=sys.stderr)
+            return 1
+        if not head:
+            print("上游未取到 signin.py 的提交记录", file=sys.stderr)
+            return 1
+        sha, src = head["sha"], "main HEAD"
+        if not tag:
+            try:
+                rel = wb_vendor_pin.fetch_latest_release()
+                tag = rel["tag"] if rel else None
+            except Exception:
+                tag = None
+
+    record = wb_vendor_pin.save_pin(sha, tag, note=args.note)
+    print(f"已登记 WorkBuddy vendored 版本指纹（{src}）")
+    print(f"  sha: {record['sha'][:12]}  tag: {record.get('tag') or '-'}")
+    print(f"  时间: {record['vendored_at']}")
+    print("  说明: 仅记录版本，不改动 vendor 里的脚本。")
+    return 0
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     ids = [args.account] if args.account else [r["id"] for r in checkin_mod.due()["pending_manual"]]
     if not ids:
@@ -622,6 +679,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("open", help="打开待手签客户端；可指定账户")
     s.add_argument("account", nargs="?", default=None)
     s.set_defaults(func=cmd_open)
+
+    s = sub.add_parser("wb-check-update",
+                       help="检查 vendored WorkBuddy 签到脚本是否落后上游（只读）")
+    s.set_defaults(func=cmd_wb_check_update)
+
+    s = sub.add_parser("wb-pin",
+                       help="登记 vendored WorkBuddy 脚本对应的上游 commit/tag（升级后跑）")
+    s.add_argument("--ref", default=None,
+                   help="按上游 tag/分支/commit 记录（默认取 main HEAD）")
+    s.add_argument("--tag", default=None, help="版本标签备注，如 v1.8.8")
+    s.add_argument("--note", default=None, help="备注")
+    s.set_defaults(func=cmd_wb_pin)
 
     s = sub.add_parser("set-balance", help="按客户端看到的余额写入快照（不记签到）")
     s.add_argument("account")

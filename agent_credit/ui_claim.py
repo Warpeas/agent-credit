@@ -306,7 +306,10 @@ def _claim_trae() -> tuple[bool, str]:
     # 用户一直活跃时还会直接返回 pending，闸门等于白问。
     # 也不再传 -CloseAfter：领取成功后要先在同一个客户端里拉明细（见下），
     # 拉完再由 Python 关掉本次冷启动的实例。
-    extra = ["-IdleWaitSec", "0"]
+    # 2026-12-11：Trae 3.x 的账户菜单/签到卡片是合成层 overlay，PrintWindow 抓不到，
+    # 屏外路线必然看不到「每日签到」。所有候选失败后允许恢复窗口切前台重试一次；
+    # ps1 会在拿到前台前保存原窗口、收尾无条件还回去（-ForceRestoreForeground）。
+    extra = ["-IdleWaitSec", "0", "-AllowForegroundFallback"]
     ok, detail = _run_ps1(SCRIPT_TRAE_OCR, LOG_DIR / "trae_claim.json",
                           timeout=300, process_name=TRAE_PROCESS, exe_path=exe_path,
                           extra_args=extra)

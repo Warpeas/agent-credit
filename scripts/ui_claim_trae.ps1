@@ -29,7 +29,13 @@ param(
     # 前台补签的空闲闸门：用户仍在用电脑就等待，超时仍活跃则放弃本次补签，
     # 绝不为了补 100 积分抢前台/移窗口。仅 -Foreground 时生效。
     [int]$IdleWaitSec = 300,
-    [int]$IdleThresholdSec = 60
+    [int]$IdleThresholdSec = 60,
+    # 2026-12-11：屏外路线所有候选都失败后，允许恢复窗口并切前台再试一次。
+    # 仅在用户明确要求「必要时把 Trae 拉到前台」时由调用方传入。
+    [switch]$AllowForegroundFallback,
+    # 2026-12-11：本次操作抢过前台后，收尾无条件还给原前台窗口（不再因
+    # 用户 8s 内有输入就跳过）。
+    [switch]$ForceRestoreForeground
 )
 if ($Foreground) { $Offscreen = $false }
 $root = Split-Path -Parent $PSScriptRoot
@@ -204,9 +210,33 @@ function Save-Foreground {
 function Restore-Foreground {
     try {
         if ($script:SavedForeground -ne [IntPtr]::Zero) {
-            # 用户已经切走并在操作时不要再抢回来。
-            if ((Get-IdleMs) -lt 8000) { [void](Log "restore-foreground: 用户正在操作，跳过抢回前台"); return }
-            [Cap32]::SetForegroundWindow($script:SavedForeground) | Out-Null
+            # 用户已经切走并在操作时不要再抢回来。2026-12-11：显式要求
+            # -ForceRestoreForeground 时例外——本次确实抢过前台，必须还回去。
+            if (-not $ForceRestoreForeground -and (Get-IdleMs) -lt 8000) {
+                [void](Log "restore-foreground: 用户正在操作，跳过抢回前台")
+                return
+            }
+            # SetForegroundWindow 在用户刚操作过时会被前台锁拒绝；Alt 键 + 绑定
+            # 输入队列可绕过（2026-12-11 实测单次调用失败，加 Alt 后成功）。
+            $curTid = [Cap32]::GetCurrentThreadId()
+            for ($i = 1; $i -le 3; $i++) {
+                if ([Cap32]::GetForegroundWindow() -eq $script:SavedForeground) { return }
+                [Cap32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero) | Out-Null
+                [Cap32]::SetForegroundWindow($script:SavedForeground) | Out-Null
+                [Cap32]::keybd_event(0x12, 0, 0x0002, [UIntPtr]::Zero) | Out-Null
+                Start-Sleep -Milliseconds 350
+                if ([Cap32]::GetForegroundWindow() -eq $script:SavedForeground) { return }
+                $tid = [uint32]0
+                [Cap32]::GetWindowThreadProcessId($script:SavedForeground, [ref]$tid) | Out-Null
+                if ($tid -ne 0) {
+                    [Cap32]::AttachThreadInput($curTid, $tid, $true) | Out-Null
+                    [Cap32]::SetForegroundWindow($script:SavedForeground) | Out-Null
+                    [Cap32]::AttachThreadInput($curTid, $tid, $false) | Out-Null
+                    Start-Sleep -Milliseconds 350
+                }
+                if ([Cap32]::GetForegroundWindow() -eq $script:SavedForeground) { return }
+            }
+            [void](Log ("restore-foreground: 还回原窗口失败，当前前台=" + [Cap32]::GetForegroundWindow()))
         }
     } catch { }
 }
@@ -707,18 +737,20 @@ function Get-OcrLines {
     for ($tryN = 1; $tryN -le $maxTry; $tryN++) {
         $bmp = New-Object System.Drawing.Bitmap($winW, $winH)
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        # PrintWindow: works without the window being in the foreground / visible,
-        # and also when the window is parked off-screen (同一桌面，DWM 照常合成)。
-        $hdc = $g.GetHdc()
-        $pw = [Cap32]::PrintWindow($hwnd, $hdc, 2)
-        $g.ReleaseHdc($hdc)
-        if ($pw -and -not (Test-Blank $bmp)) { $g.Dispose(); break }
+        # 2026-12-11：前台模式必须优先 CopyFromScreen。Trae 3.x 的账户菜单/签到卡片
+        # 是合成层 overlay，PrintWindow(PW_RENDERFULLCONTENT) 抓不到菜单内容——旧实现
+        # 先 PrintWindow、非空白就不再兜底，导致菜单明明展开却 OCR 不到「每日签到」。
         if (-not $Offscreen) {
-            # Fall back to screen capture when it yields a blank frame.
             $g.CopyFromScreen($winX, $winY, 0, 0, $bmp.Size)
             $g.Dispose()
             break
         }
+        # 屏外模式：PrintWindow works without the window being in the foreground /
+        # visible, and also when the window is parked off-screen.
+        $hdc = $g.GetHdc()
+        $pw = [Cap32]::PrintWindow($hwnd, $hdc, 2)
+        $g.ReleaseHdc($hdc)
+        if ($pw -and -not (Test-Blank $bmp)) { $g.Dispose(); break }
         $g.Dispose()
         if ($tryN -lt $maxTry) {
             if ($tryN -eq 1) { [void](Log "step: 屏外捕获空白帧，2s 间隔重试（backgroundThrottling 容忍）") }
@@ -1574,7 +1606,8 @@ function Save-Shot($tag) {
 
 # 2026-12-09：菜单入口文案由「每日领N积分」改为「每日签到」（左侧菜单项 @106,438）。
 # 「每日签到」放在「签到」前，优先精确命中新入口（Find-WordHit 需整行精确）。
-$clickWords  = @("每日领", "每日签到", "签到", "Check in", "Check-in", "Checkin")
+# 2026-12-11：再补「每日打卡 / 每日登录 / 立即签到」，覆盖不同版本/语言包。
+$clickWords  = @("每日领", "每日签到", "每日打卡", "每日登录", "签到", "立即签到", "Check in", "Check-in", "Checkin")
 $claimWords  = @("已签到", "已领", "今日已签", "已获得", "Checked in", "Checked-in")
 
 # 2026-10-15：加 $xMax 区域限制。已签词（「今日已签」等）在左下角卡片/账户菜单，
@@ -1625,7 +1658,7 @@ function Find-EntryWord($lines, [string[]]$needles) {
         # 会在首页就被误判成入口 -> 脚本跳过「点头像开菜单」直接点错地方。
         # 「每日领」是菜单独有的强特征，永远优先采信；其余 needle 只有在账户
         # 菜单确实展开时才认。
-        if ($n -ne "每日领" -and $n -ne "每日签到" -and -not $menuOpen) { continue }
+        if ($n -notin @("每日领", "每日签到", "每日打卡", "每日登录") -and -not $menuOpen) { continue }
         # 2026-10-25：菜单展开也不够——聊天侧栏的任务标题「检查今日签到情况」
         # 在 x<30% 且含「签到」，被当成入口点了 4 次（@850,167 等），全部落在
         # 对话标题上，余额一分没动。入口只可能是「每日领」行，或**独立短词**
@@ -1633,9 +1666,10 @@ function Find-EntryWord($lines, [string[]]$needles) {
         # 2026-12-09：新菜单入口文案改为「每日签到」（精确 4 字，@106,438），
         # 不再是「每日领N积分」。允许它作为入口 needle，但仍是精确整行匹配，
         # 「每日签到赚积分」这类 banner 长句不会误命中。
-        if ($n -ne "每日领" -and $n -ne "每日签到" -and
+        if ($n -notin @("每日领", "每日签到", "每日打卡", "每日登录") -and
             $h.text -notmatch '^\s*(签到|立即签到|Check\s*-?\s*in|Checkin)\s*$') { continue }
         if ($n -eq "每日签到" -and $h.text -notmatch '^\s*每日签到\s*$') { continue }
+        if ($n -in @("每日打卡", "每日登录") -and $h.text -notmatch ('^\s*' + [regex]::Escape($n) + '\s*$')) { continue }
         return $h
     }
     return $null
@@ -1662,8 +1696,12 @@ function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
     Start-Sleep -Seconds 3
 
     # 2) 确认卡片标题出现，取标题 y；标题「每日签到」行本身稳定可见
+    # 2.5) 2026-12-11：新版卡片按钮是黑底白字「签到」，OCR 这次能看见（@504,1818）。
+    #      先信 OCR，再退回像素扫描——像素扫描在浅色卡片上会把正文误判成药丸。
+    $cardLines = @(Get-OcrLines)
+    Dump-Ocr $cardLines ("trae-dailycard-open-" + $tag)
     $card = $null
-    foreach ($l in @(Get-OcrLines)) {
+    foreach ($l in $cardLines) {
         if ($l.text -match '每日签到.{0,4}领取' -or $l.text -match '每日签到') {
             $card = $l; break
         }
@@ -1672,33 +1710,44 @@ function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
         return New-TraeClaimResult 'pending' '点「每日签到」后未出现签到卡片标题，无法继续（新卡片路线）'
     }
     $cardY = $card.y
-    $offer = Find-OfferAmount @(Get-OcrLines)
-    [void](Log ("step: [" + $tag + "] 卡片已弹出 titleY=" + $cardY + " offer=" + $offer))
+    $offer = Find-OfferAmount $cardLines
+    [void](Log ("step: [" + $tag + "] 卡片已弹出 titleY=" + $cardY + " offer=" + $offer + " bal0=" + $b0))
 
-    # 3) 像素扫描找黑钮：标题行下方 30~180px、卡片所在的左半窗口。
-    #    先 hover 触发渲染（hide/show），再扫；用 Find-ButtonPill 的对比色机制。
-    if ($Offscreen) {
-        Send-SynthMouse ($ex + 60) ($cardY + 120) -HoverOnly | Out-Null
-    }
-    Start-Sleep -Milliseconds 600
-    $x0 = [int]($winW * 0.02)
-    $x1 = [int]($winW * 0.30)
+    # 3) 先 OCR 定位「签到」短词；失败再像素扫描。
+    #    2026-12-11 实测：卡片正文「会员专享模型折扣…」的深色字被像素扫描当成
+    #    len=45 的「黑钮」，点在 @226,1768 空处；真正的按钮在右侧 @504,1818。
     $btn = $null
-    # MaxLen=320：新卡片黑钮实测长 ~285px（含抗锯齿边缘），旧上限 260 会把它
-    # 判为超长丢弃、转而选中左侧「升级权益」按钮（~110px）——2026-12-09 实锤。
-    foreach ($dy in @(140, 110, 170, 80)) {
-        $btn = Find-ButtonPill ($cardY + $dy) $x0 $x1 320
-        if ($btn) { break }
+    $btnOcr = Find-SignButton $cardLines $cardY
+    if ($btnOcr) {
+        $btn = @{ x = [int]($btnOcr.x + $btnOcr.w / 2); y = [int]($btnOcr.y + $btnOcr.h / 2); len = [int]$btnOcr.w }
+        [void](Log ("step: [" + $tag + "] OCR 定位「签到」按钮 @" + $btn.x + "," + $btn.y))
+    }
+    else {
+        # 3b) 像素扫描找黑钮：标题行下方 30~260px、卡片所在的左半窗口。
+        if ($Offscreen) {
+            Send-SynthMouse ($ex + 60) ($cardY + 120) -HoverOnly | Out-Null
+        }
+        Start-Sleep -Milliseconds 600
+        $x0 = [int]($winW * 0.02)
+        $x1 = [int]($winW * 0.30)
+        # MaxLen=320：新卡片黑钮实测长 ~285px（含抗锯齿边缘），旧上限 260 会把它
+        # 判为超长丢弃、转而选中左侧「升级权益」按钮（~110px）——2026-12-09 实锤。
+        # 2026-12-11：补 200~260 的 dy——新版卡片按钮在标题下方 ~210px，旧表最大
+        # 170，直接扫不到，才会误选正文里的假区段。
+        foreach ($dy in @(140, 110, 170, 80, 210, 230, 200, 260)) {
+            $btn = Find-ButtonPill ($cardY + $dy) $x0 $x1 320
+            if ($btn) { break }
+        }
     }
     if (-not $btn) {
         Dump-Ocr @(Get-OcrLines) "trae-dailycard-nobtn"
-        return New-TraeClaimResult 'pending' '签到卡片已弹出但「签到」黑钮像素扫描未命中（新卡片路线，不盲点）'
+        return New-TraeClaimResult 'pending' '签到卡片已弹出但「签到」黑钮 OCR/像素扫描均未命中（新卡片路线，不盲点）'
     }
     $bx2 = [int]$btn.x
     $by2 = [int]$btn.y
-    [void](Log ("step: [" + $tag + "] 黑钮像素定位 @" + $bx2 + "," + $by2 + " len=" + $btn.len))
+    [void](Log ("step: [" + $tag + "] 签到按钮定位 @" + $bx2 + "," + $by2 + " len=" + $btn.len))
 
-    # 4) 点黑钮后复核：优先「已领取」新出现，其次 granted，最后余额差
+    # 4) 点黑钮后复核：优先「已领取」新出现，其次 granted，最后重开账户菜单读余额差
     [void](Click-At $bx2 $by2 -SkipSynth)
     foreach ($i in 1..3) {
         Start-Sleep -Seconds 2
@@ -1718,8 +1767,33 @@ function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
         if ($offer -gt 0 -and $b1 -ge 0 -and $b0 -ge 0 -and $b1 -gt $b0) {
             return New-TraeClaimResult 'ok' ("签到成功（余额 $b0 -> $b1）[granted] " + ($b1 - $b0)) ($b1 - $b0)
         }
+        # 4b) 卡片反馈可能一闪而过；重开账户菜单读余额（2026-12-11 新增）。
+        if ($i -ge 2) {
+            $b2 = Get-AccountMenuBalance
+            if ($b2 -ge 0 -and $b0 -ge 0 -and $b2 -gt $b0) {
+                return New-TraeClaimResult 'ok' ("签到成功（重开菜单：$b0 -> $b2）[granted] " + ($b2 - $b0)) ($b2 - $b0)
+            }
+        }
     }
     return New-TraeClaimResult 'pending' '已点击黑钮但未捕获到账反馈（既无「已领取」也无 granted/余额差）'
+}
+
+# 2026-12-11：签到后重开账户菜单读余额（ACCOUNT_MENU_BALANCE）。
+# 卡片按钮点击后可能没有文字反馈，但账户菜单头部的余额一定会加 100。
+function Get-AccountMenuBalance {
+    $ax = [int]($winW * 0.020)
+    $ay = [int]($winH * 0.983)
+    for ($k = 1; $k -le 2; $k++) {
+        [void](Click-At $ax $ay -SkipSynth)
+        Start-Sleep -Seconds 2
+        $ls = @(Get-OcrLines)
+        Dump-Ocr $ls ("trae-balance-menu-" + $k)
+        if (Test-MenuOpen $ls) {
+            $b = Find-Balance $ls
+            if ($b -ge 0) { return $b }
+        }
+    }
+    return -1
 }
 
 # 单窗口签到主流程。函数只返回一个结果对象；Out-Json/exit 由最外层候选循环统一收尾。
@@ -1838,73 +1912,109 @@ if (-not $entry) {
     # 左下角用户名是稳定锚点（实测「用户71294228173」@109,1732，右边跟「免费」标签）。
     # 直接点用户名文字本身——猜头像图标坐标会时灵时不灵（实测点偏就打不开菜单），
     # 而用户名是一条明确的文本，账户菜单的触发区也覆盖它。
-    $userHit = $null
-    # 2026-10-13：新版账户条整行被 OCR 并成一条「0用户71294228173免费」，
-    # words 是**单字数组**（{0,用,户,71294228173,免,费}），旧的
-    # $w.text.StartsWith("用户") 永远匹配不到 -> 候选点一个都生成不出来，
-    # 菜单根本打不开。改成按整行文本定位。
+    # 2026-12-11：账户条识别跨版本适配。
+    # 旧版：左下「用户71294228173 免费」；新版 3.x：左下「Yina 免费」；设置页
+    # 打开时账户条被设置面板标题「Yina 免费」替代（位于窗口中上部）。OCR 对
+    # 左下角小字经常整行漏检（今天实锤：整页只看到任务名里的「签到」），所以
+    # 除了 OCR 锚点，必须保留几何兜底点。
+    # 2026-12-11：左下活动卡（小浣熊/法律那些事）会把账户条压在下面，OCR 只能看到
+    # 底部的「立即参与」按钮。先按卡片右上角的关闭 X 收掉它，否则点账户条全落在
+    # 活动按钮上（今天 4 次 pending 的直接原因之一）。
+    $promoBtn = $null
     foreach ($l in $lines) {
         if (-not $l.text) { continue }
-        if ($l.text -notmatch '用户\s*\d+') { continue }
-        if (-not $userHit -or $l.y -gt $userHit.y) {
-            $userHit = @{ x = $l.x; y = $l.y; w = $l.w; h = $l.h; text = $l.text }
-        }
+        if ($l.text -notmatch '立即参与|立即参加') { continue }
+        if ($l.x -ge [int]($winW * 0.35) -or $l.y -lt [int]($winH * 0.90)) { continue }
+        $promoBtn = $l; break
     }
-    if (-not $userHit) {
-        # 退而求其次：会员标签「免费」也在同一账户条上
-        foreach ($l in $lines) {
-            if (-not $l.text) { continue }
-            if ($l.text -notmatch '免费') { continue }
-            if (-not $userHit -or $l.y -gt $userHit.y) {
-                $userHit = @{ x = $l.x; y = $l.y; w = $l.w; h = $l.h; text = $l.text }
-            }
-        }
+    if ($promoBtn) {
+        # 实测（3600x2040）：按钮 @248,1982，关闭 X @470,1640。
+        # 用相对偏移适配不同窗口尺寸/不同活动卡。
+        $px = [int]($promoBtn.x + $winW * 0.062)
+        $py = [int]($promoBtn.y - $winH * 0.168)
+        [void](Log ("step: 左下活动卡遮挡账户条（" + $promoBtn.text + "），点关闭 X @" + $px + "," + $py))
+        [void](Click-At $px $py -SkipSynth)
+        Start-Sleep -Seconds 1
+        $lines = Get-OcrLines
     }
-    if ($userHit) {
-        $ax = $userHit.x - 45
-        $ay = $userHit.y + [int]($userHit.h / 2)
+
+    $candidates = New-Object System.Collections.ArrayList
+    $seenCand = @{}
+    $addCand = {
+        param($x, $y, $why)
+        $x = [int]$x; $y = [int]$y
+        if ($x -lt 0 -or $y -lt 0 -or $x -ge $winW -or $y -ge $winH) { return }
+        # 12px 网格去重，多点同排只保留一个
+        $k = "{0},{1}" -f ([int]($x / 12) * 12), ([int]($y / 12) * 12)
+        if ($seenCand.ContainsKey($k)) { return }
+        $seenCand[$k] = $true
+        [void]$candidates.Add(@{ x = $x; y = $y; why = $why })
     }
-    else {
-        $ax = [int]($winW * 0.028)
-        $ay = [int]($winH - ($winH * 0.028))
-    }
-    if ($AvatarX -gt 0) { $ax = $AvatarX }
-    if ($AvatarY -gt 0) { $ay = $AvatarY }
-    # 账户条（左下角）候选点击点。实测很反直觉：
-    #   点「免费」标签左侧约 45px → 菜单能打开；点用户名文字中部 → 打不开。
-    # 所以两个位置都生成候选点，轮流试，别把赌注压在一个坐标上。
-    $accWords = @()
+
+    # ① 显式坐标最优先（人工调试 / 已知布局）
+    if ($AvatarX -gt 0 -and $AvatarY -gt 0) { & $addCand $AvatarX $AvatarY "arg" }
+
+    # ② 左下角几何锚点优先：账户条是固定底部栏，跨版本位置最稳定。
+    #    2026-12-11 实锤：OCR 看不见「Yina 免费」，而这个点一次就能开菜单。
+    & $addCand ([int]($winW * 0.020)) ([int]($winH * 0.983)) "geo-primary"
+
+    # ② 左下账户条：行文本含 用户N / 免费 / Free / Pro，落在左下 35%W × 32%H。
+    #    头像图标在文本左侧 30~60px；整行文字中心也点（新版触发区覆盖整行）。
+    $bottomHits = @()
     foreach ($l in $lines) {
-        if (-not $l.words) { continue }
-        foreach ($w in $l.words) {
-            if ($w.text.StartsWith("用户") -or $w.text -eq "免费") { $accWords += $w }
+        if (-not $l.text) { continue }
+        if ($l.y -lt [int]($winH * 0.68) -or $l.x -ge [int]($winW * 0.35)) { continue }
+        if ($l.text -match '会员首月|立减|立即升级|限时|优惠|活动') { continue }
+        $hasUserWord = $false
+        if ($l.words) {
+            foreach ($w in $l.words) { if ($w.text -match '^(用户|免费|Free|Pro)$') { $hasUserWord = $true; break } }
+        }
+        if ($l.text -match '用户\s*\d+' -or $l.text -match '免费' -or
+            $l.text -match 'Free' -or $l.text -match '(?i)\bPro\b' -or $hasUserWord) {
+            $bottomHits += $l
         }
     }
-    $candidates = @()
-    # 2026-10-25：$userHit 算出的锚点（账户条行 y 中心、左侧头像区）原来**从未
-    # 进入候选列表**——下面 $accWords 依赖 StartsWith("用户")，而新版 OCR 的 words
-    # 是单字数组 {0,用,户,71294228173,免,费}，永远匹配不到 → 只剩兜底点
-    # (2.8%W, 97.2%H)=108,2031，正好落在头像右侧的空白缝里，连点 3 天都开不了菜单。
-    # 把锚点作为首选候选，兜底点保留。
-    if ($userHit) { $candidates += @{ x = $ax; y = $ay } }
-    foreach ($w in $accWords) {
-        $cy = $w.y + [int]($w.h / 2)
-        # 截图实测：绿色头像图标中心在用户名左侧约 30px，这就是菜单触发区
-        $candidates += @{ x = ($w.x - 30); y = $cy }
-        $candidates += @{ x = ($w.x - 45); y = $cy }
-        $candidates += @{ x = ($w.x + 20); y = $cy }
+    foreach ($l in $bottomHits) {
+        $cy = $l.y + [int]($l.h / 2)
+        & $addCand ($l.x - 30) $cy ("acct-left:" + $l.text)
+        & $addCand ($l.x - 45) $cy ("acct-avatar:" + $l.text)
+        & $addCand ($l.x + [int]($l.w / 2)) $cy ("acct-row:" + $l.text)
+        & $addCand ($l.x + 20) $cy ("acct-text:" + $l.text)
     }
-    $candidates += @{ x = [int]($winW * 0.028); y = [int]($winH * 0.972) }
+
+    # ③ 设置面板 / 账号面板标题里的「Yina 免费」（设置打开时左下账户条不可见）
+    foreach ($l in $lines) {
+        if (-not $l.text) { continue }
+        if ($l.y -gt [int]($winH * 0.25)) { continue }
+        if ($l.text -notmatch '免费|Free|(?i)\bPro\b') { continue }
+        $cy = $l.y + [int]($l.h / 2)
+        & $addCand ($l.x + [int]($l.w / 2)) $cy ("panel-acct:" + $l.text)
+        & $addCand ($l.x - 45) $cy ("panel-avatar:" + $l.text)
+    }
+
+    # ④ 几何兜底：不同版本账户条约在左下角 (1~6%W, 93~99%H)。
+    #    2026-12-11 实测：Windows OCR 漏掉「Yina 免费」，只有几何点能开菜单；
+    #    关闭左下活动卡后账户行会下移到 ~98.3%H，所以纵向要覆盖到 0.985。
+    foreach ($fx in @(0.013, 0.020, 0.033, 0.060)) {
+        foreach ($fy in @(0.946, 0.968, 0.983)) {
+            & $addCand ([int]($winW * $fx)) ([int]($winH * $fy)) "geo"
+        }
+    }
+    # 旧版兜底点保留
+    & $addCand ([int]($winW * 0.028)) ([int]($winH * 0.972)) "geo-old"
+
     $ci = 0
+    $triedStages = New-Object System.Collections.ArrayList
     # 菜单是 toggle：重复点击同一个区域会把刚打开的菜单关掉。
     # 所以每个候选点只点一次，点完连续检测几轮；没检测到就 ESC 收掉再换下一个点。
-    [void](Log ("step: 首页无入口，试账户条候选点 " + $candidates.Count + " 个"))
+    [void](Log ("step: 首页无入口，试账户条候选点 " + $candidates.Count + " 个: " + (($candidates | ForEach-Object { "@" + $_.x + "," + $_.y + "(" + $_.why + ")" }) -join " ")))
     foreach ($cand in $candidates) {
-        [void](Log ("step: 点候选 #" + $ci + " @" + $cand.x + "," + $cand.y))
+        [void](Log ("step: 点候选 #" + $ci + " @" + $cand.x + "," + $cand.y + " (" + $cand.why + ")"))
         # 2026-10-25：账户条这里原来走合成消息，10-25 00:55 实测 msg-ok 但菜单没开，
         # 4s 后就放弃 → 「未找到签到入口」。账户菜单是动作入口，和签到按钮同口径：
         # 直接 UIA → BringBack 真实点击（屏外窗口已 TOPMOST，不会被前台窗口盖住）。
         [void](Click-At $cand.x $cand.y -SkipSynth)
+        $stage = "clicked-no-menu"
         foreach ($sub in 1..2) {
             Start-Sleep -Seconds 2
             $lines = Get-OcrLines
@@ -1912,10 +2022,12 @@ if (-not $entry) {
             if ($sub -eq 1) { Save-Shot ("02-menu-" + $ci) }
             $entry = Find-EntryWord $lines $clickWords
             $claimed = Find-AnyLine $lines $claimWords ([int]($winW * 0.3))
+            if ($entry) { $stage = "entry-found"; break }
+            if (Test-MenuOpen $lines) { $stage = "menu-open-no-entry"; break }
             # 只有「入口」或「菜单确实展开了」才算拿到目标。光有状态文案不算——
             # 否则一张跨天残留的「已签到」会让循环立刻收手，连菜单里的入口都没看。
-            if ($entry -or (Test-MenuOpen $lines)) { break }
         }
+        [void]$triedStages.Add(("#" + $ci + "@" + $cand.x + "," + $cand.y + "(" + $cand.why + "):" + $stage))
         if ($entry -or (Test-MenuOpen $lines)) { break }
         # ESC 收掉可能的菜单/浮层，再试下一个候选点（屏外：keybd_event 会落到
         # 用户前台窗口，改用合成 ESC 直投客户端队列）
@@ -1927,6 +2039,9 @@ if (-not $entry) {
         }
         Start-Sleep -Milliseconds 600
         $ci++
+    }
+    if (-not $entry -and -not (Test-MenuOpen $lines)) {
+        [void](Log ("step: 账户条候选全部未展开菜单；尝试记录: " + ($triedStages -join " | ")))
     }
 }
 
@@ -1995,7 +2110,8 @@ if (-not $entry -and -not (Test-MenuOpen $lines)) {
 # 防御性 pending：菜单已开、下轮触发重试即可（幂等，无副作用）。
 if (-not $entry -and (Test-MenuOpen $lines)) {
     $peekM = ($lines | Select-Object -First 12 | ForEach-Object { $_.text }) -join "/"
-    return New-TraeClaimResult 'pending' ("头像菜单已展开但未命中「每日领」入口（右侧菜单适配中）；页面: " + $peekM)
+    $tryTxt = if ($triedStages.Count -gt 0) { "；尝试: " + ($triedStages -join " | ") } else { "" }
+    return New-TraeClaimResult 'pending' ("头像菜单已展开但未命中「每日签到」入口（菜单布局适配中）" + $tryTxt + "；页面: " + $peekM)
 }
 
 if (-not $entry -and -not $claimed) {
@@ -2010,7 +2126,7 @@ if (-not $entry -and -not $claimed) {
         }
     }
     $peek = ($lines | Select-Object -First 10 | ForEach-Object { $_.text }) -join "/"
-    $msg = ("未找到签到入口；相关词: " + ($diag -join " | ") + "；页面: " + $peek)
+    $msg = ("未找到签到入口；尝试: " + ($triedStages -join " | ") + "；相关词: " + ($diag -join " | ") + "；页面: " + $peek)
     if ($Explore) { return New-TraeClaimResult 'explore' $msg }
     return New-TraeClaimResult 'pending' $msg
 }
@@ -2311,6 +2427,20 @@ while ($true) {
         $result = New-TraeClaimResult 'failed' 'Invoke-TraeWindowClaim 返回值污染或缺失'
     } else {
         $result = $claimOutput[0]
+    }
+    # 2026-12-11：屏外路线失败后，按用户授权恢复窗口并切前台再试一次。
+    # 只对 pending 生效（failed 多为窗口/环境问题，重试无意义）。
+    if ($result.Status -eq 'pending' -and $AllowForegroundFallback -and $Offscreen) {
+        [void](Log "fallback: 屏外路线未成功，恢复窗口并切前台重试（结束后归还原前台）")
+        $script:Offscreen = $false
+        $script:ForceRestoreForeground = $true
+        Start-Sleep -Seconds 1
+        $claimOutput = @(Invoke-TraeWindowClaim $cand.H)
+        if ($claimOutput.Count -ne 1 -or $claimOutput[0] -isnot [pscustomobject] -or -not $claimOutput[0].PSObject.Properties['Status']) {
+            $result = New-TraeClaimResult 'failed' '前台重试返回值污染或缺失'
+        } else {
+            $result = $claimOutput[0]
+        }
     }
     [void](Log ("multi-window: candidate=$candidateIndex handle=$($cand.H) status=$($result.Status) detail=" + $result.Detail))
 

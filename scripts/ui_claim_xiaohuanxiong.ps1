@@ -1,6 +1,16 @@
-﻿# Xiaohuanxiong desktop check-in verification (no sign-in button exists).
-# Opening the signed-in client grants the daily credits. Success requires the
-# client's own points details to show today's grant and its extended expiry.
+﻿# Xiaohuanxiong desktop claim (2026-12-11 新机制适配 + 拆雷版).
+#
+# 旧机制：打开已登录客户端即发放当日积分，无签到按钮 —— 只需核对积分明细里
+#   今日 +300 发放条目与 7 天有效期。
+# 新机制（2026-12-11 实测）：客户端出现「领取积分」按钮（今日积分待领取，
+#   24:00 前领取、领取后可用 7 天）；点击后会弹出滑块安全验证。
+#   本脚本只负责「点一下领取」，把滑块交还人工，绝不模拟/绕过验证（SAFETY 红线）。
+#
+# 安全（2026-12-11 拆雷）：本脚本一律不 Stop-Process / taskkill / Start-Process
+#   客户端。旧版有 Restart-WithA11y（强杀同名进程再带 --force-renderer-accessibility
+#   重启），会误杀宿主 Box-Agent 依赖的小浣熊常驻 MCP 服务、把正在运行的助手一起
+#   带下线，已整体移除；关闭「本次新拉起实例」的收尾统一交给 Python 侧按 PID 差集做。
+#   a11y 树不可用/找不到控件时改为安全放弃（pending）并给出人工提示。
 param(
     [Parameter(Mandatory = $true)][string]$ProcessMatch,
     [string]$OutFile = "",
@@ -13,6 +23,8 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -23,65 +35,13 @@ public static class XiaoHuanNative {
 }
 "@
 
-$script:healed = $false
-$script:restartedProcId = -1   # 自愈重启拉起的进程 PID；-1=未自愈（客户端是主人开的，不清理）
-
-function Close-OwnInstance {
-    # 恢复到「签到前」的运行状态（2026-12-04 引入、2026-12-05 修复两个 bug）。
-    # 仅当客户端是本脚本自愈重启拉起的（$script:restartedProcId>=0）才清理；
-    # 主人本来就开着的实例（为 -1）绝不清理，避免误杀正在使用的客户端。
-    #
-    # bug1（12-05 实测残留 5 个孤儿进程）：脚本 Start-Process 拉起的 launcher 启动
-    #   主窗口进程后就退出了（主窗口进程的父进程已死），主窗口与 crashpad/gpu/network/
-    #   renderer 是「同根的兄弟」，不是父子。taskkill /T 沿父子链杀，杀不到这些兄弟——
-    #   所以签完后整组留下。现在改为：先算出签到组的孤儿根，再对根整树 kill。
-    # bug2：原实现「遍历所有同名进程逐个 kill」会误杀宿主 Box-Agent 的小浣熊 MCP 服务
-    #   （命令行含 mcp.cjs、父进程 box-agent-acp.exe，是常驻正常服务）。现在排除它。
-    if ($script:restartedProcId -lt 0) { return }
-
-    # 收集签到组候选：同名进程里，排除宿主 MCP 服务（--headless / mcp.cjs）。
-    $group = New-Object System.Collections.ArrayList
-    foreach ($p in (Get-CimInstance Win32_Process -Filter "Name='商汤小浣熊.exe'" -ErrorAction SilentlyContinue)) {
-        $cmd = [string]$p.CommandLine
-        if ($cmd -match 'mcp\.cjs|browser-tools|--headless') { continue }  # 宿主 MCP 服务，别碰
-        [void]$group.Add([int]$p.ProcessId)
-    }
-    if ($group.Count -eq 0) { return }
-    $groupIds = @($group)
-
-    # 由记录的主窗口 PID 追到「孤儿根」：父进程不在同名进程集合里（已退出或非本组）即为根。
-    $rootId = $script:restartedProcId
-    $byId = @{}
-    foreach ($pid in $groupIds) { $byId[$pid] = $true }
-    for ($i = 0; $i -lt 8; $i++) {
-        $me = Get-CimInstance Win32_Process -Filter "ProcessId=$rootId" -ErrorAction SilentlyContinue
-        if (-not $me) { break }
-        $ppid = [int]$me.ParentProcessId
-        if (-not $byId.ContainsKey($ppid)) { break }   # 父已不在本组 → 我就是根
-        $rootId = $ppid
-    }
-    try {
-        # 先整树 kill 孤儿根（覆盖主窗口 + 它已派生的子进程），
-        # 再对组内剩余的兄弟进程逐个 kill（crashpad/gpu/network 等同根孤儿）。
-        Start-Process -FilePath "taskkill.exe" -ArgumentList "/PID", $rootId, "/T", "/F" `
-            -WindowStyle Hidden -ErrorAction SilentlyContinue
-        foreach ($pid in $groupIds) {
-            if ($pid -eq $rootId) { continue }
-            Start-Process -FilePath "taskkill.exe" -ArgumentList "/PID", $pid, "/T", "/F" `
-                -WindowStyle Hidden -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Milliseconds 800
-    } catch { }
-}
 function Save-Result([string]$status, [string]$detail) {
     $payload = @{ status = $status; detail = $detail } | ConvertTo-Json -Compress
     if ($OutFile) {
         [System.IO.File]::WriteAllText($OutFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
     }
-    # 无论签到结果如何，都恢复到「签到前」状态（清掉本脚本自己重启拉起的进程）。
-    Close-OwnInstance
     Write-Output $payload
-    if ($status -eq "ok") { exit 0 }
+    if ($status -eq "ok" -or $status -eq "already") { exit 0 }
     exit 2
 }
 
@@ -90,28 +50,27 @@ $grantDay = [datetime]::ParseExact($Today, "yyyy-MM-dd", $null)
 $expectedExpiry = $grantDay.AddDays(6).ToString("MM-dd")
 $patterns = @($ProcessMatch.Split("|") | Where-Object { $_ })
 
+# 1) 附加到已运行的主窗口（绝不启动、绝不重启客户端）
 $proc = $null
 $deadline = (Get-Date).AddSeconds($WaitSeconds)
 while ((Get-Date) -lt $deadline) {
     $proc = Get-Process | Where-Object {
-        $candidate = $_
-        if ($candidate.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
-        foreach ($pattern in $patterns) {
-            if ($candidate.ProcessName -like "*$pattern*") { return $true }
-        }
+        $c = $_
+        if ($c.MainWindowHandle -eq [IntPtr]::Zero) { return $false }
+        foreach ($p in $patterns) { if ($c.ProcessName -like "*$p*") { return $true } }
         return $false
     } | Select-Object -First 1
     if ($proc) { break }
     Start-Sleep -Milliseconds 800
 }
-if (-not $proc) { Save-Result "notfound" "未找到小浣熊客户端主窗口" }
+if (-not $proc) { Save-Result "notfound" "未找到小浣熊客户端主窗口（本脚本不自动启动/重启，请手动打开客户端后重试）" }
 
 [void][XiaoHuanNative]::ShowWindow($proc.MainWindowHandle, 9)
 Start-Sleep -Milliseconds 400
 [void][XiaoHuanNative]::SetForegroundWindow($proc.MainWindowHandle)
 Start-Sleep -Milliseconds 500
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
-if (-not $root) { Save-Result "failed" "无法附加 UI Automation" }
+if (-not $root) { Save-Result "failed" "无法附加 UI Automation（不重启客户端，请手动打开积分页后重试）" }
 
 $types = @(
     [System.Windows.Automation.ControlType]::Button,
@@ -134,6 +93,21 @@ function Get-Names($rootEl) {
     }
     return $names
 }
+# Electron 的积分页/领取弹窗常是独立顶层窗口，主窗口 UIA 树看不到 —— 遍历进程全部
+# 顶层窗口逐一抓取，任一命中即采用（沿用 2026-12-04 增强）。
+function Get-Names-AllWindows {
+    $agg = New-Object System.Collections.Generic.List[string]
+    $pidToUse = $proc.Id
+    $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Children,
+        (New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $pidToUse)))
+    for ($i = 0; $i -lt $wins.Count; $i++) {
+        try { foreach ($n in @(Get-Names $wins.Item($i))) { $agg.Add($n) } } catch { }
+    }
+    foreach ($n in @(Get-Names $root)) { $agg.Add($n) }
+    return $agg
+}
 function Invoke-Element($el) {
     try {
         $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
@@ -151,109 +125,96 @@ function Invoke-Element($el) {
         return $true
     } catch { return $false }
 }
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-
-function Open-Details([System.Windows.Automation.AutomationElement]$rootEl) {
-    $names = @(Get-Names $rootEl)
-    # 详情可能已开着（用户刚看过或上一轮成功）；此时只读，不再次点击入口。
-    if ((($names -join "`n") -match "积分构成") -and (($names -join "`n") -match "积分明细")) { return $true }
-    foreach ($type in $types) {
-        $cond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
-        try { $els = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) }
-        catch { continue }
-        for ($i = 0; $i -lt $els.Count; $i++) {
-            $el = $els.Item($i)
-            if ($el.Current.Name.Trim() -match "^可用积分(?::|\s)*\d+$" -and $el.Current.IsEnabled) {
-                if (Invoke-Element $el) { return $true }
-            }
-        }
-    }
-    return $false
-}
-function Restart-WithA11y {
-    # 自愈（2026-12-02）：新版渲染层默认不建无障碍树（UIA 只剩外壳 Pane，
-    # 「可用积分」入口消失）。带参数重启客户端让 UIA 树回来，返回新主窗口进程。
-    $script:healed = $true
-    $exes = @(Get-Process -Name "商汤小浣熊" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path -First 1)
-    Get-Process -Name "商汤小浣熊" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    $exe = if ($exes.Count -gt 0 -and $exes[0]) { $exes[0] } else { "C:\Program Files\raccoon-ai\商汤小浣熊.exe" }
-    Start-Process -FilePath $exe -ArgumentList "--force-renderer-accessibility"
-    $deadline2 = (Get-Date).AddSeconds(40)
-    while ((Get-Date) -lt $deadline2) {
-        $p2 = Get-Process -Name "商汤小浣熊" -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-        if ($p2) {
-            $script:restartedProcId = $p2.Id
-            return $p2
-        }
-        Start-Sleep -Milliseconds 800
-    }
-    return $null
-}
-
-$opened = Open-Details $root
-if (-not $opened) {
-    $p2 = Restart-WithA11y
-    if ($p2) {
-        [void][XiaoHuanNative]::ShowWindow($p2.MainWindowHandle, 9)
-        Start-Sleep -Milliseconds 1200
-        [void][XiaoHuanNative]::SetForegroundWindow($p2.MainWindowHandle)
-        Start-Sleep -Milliseconds 500
-        $root = [System.Windows.Automation.AutomationElement]::FromHandle($p2.MainWindowHandle)
-        $proc = $p2
-        $opened = Open-Details $root
-    }
-}
-if (-not $opened) { Save-Result "failed" "未找到可点击的「可用积分」详情入口（含 a11y 自愈重启）" }
-
-$body = ""
-$names = @()
-$detailDeadline = (Get-Date).AddSeconds(20)
-# 抓取详情文本（2026-12-04 增强）：之前只从主窗口句柄 $root 重复抓，Electron 的积分详情
-# 常是独立的顶层弹窗，主窗口 UIA 树看不到它——这正是「详情已打开但页面为空」的原因。
-# 现在遍历进程的全部顶层窗口（含弹窗）逐一抓取，任一窗口命中即采用。
-function Get-Names-AllWindows {
-    $agg = New-Object System.Collections.Generic.List[string]
-    $pidToUse = $proc.Id
+# 在进程全部顶层窗口里按名字正则找一个控件（可要求 IsEnabled）。
+function Find-ElementByName([string]$namePattern, [bool]$needEnabled) {
     $wins = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
         [System.Windows.Automation.TreeScope]::Children,
         (New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $pidToUse)))
-    for ($i = 0; $i -lt $wins.Count; $i++) {
-        try {
-            foreach ($n in @(Get-Names $wins.Item($i))) { $agg.Add($n) }
-        } catch { }
+            [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $proc.Id)))
+    $roots = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $wins.Count; $i++) { [void]$roots.Add($wins.Item($i)) }
+    [void]$roots.Add($root)
+    foreach ($w in $roots) {
+        foreach ($type in $types) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
+            try { $els = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) }
+            catch { continue }
+            for ($i = 0; $i -lt $els.Count; $i++) {
+                $el = $els.Item($i)
+                if ($el.Current.Name.Trim() -match $namePattern) {
+                    if (-not $needEnabled -or $el.Current.IsEnabled) { return $el }
+                }
+            }
+        }
     }
-    # 兜底：再抓一次主窗口（详情若是主窗口内的视图则由这里命中）
-    foreach ($n in @(Get-Names $root)) { $agg.Add($n) }
-    return $agg
+    return $null
 }
-while ((Get-Date) -lt $detailDeadline) {
-    Start-Sleep -Seconds 1
-    $names = @(Get-Names-AllWindows)
-    $body = $names -join "`n"
-    if ($body -match "积分构成" -and $body -match "积分明细") { break }
-}
-if ($body -notmatch "积分构成" -or $body -notmatch "积分明细") {
-    Save-Result "failed" "已点击积分入口，但积分详情未打开（可能页面改版）"
+function Read-Body {
+    Start-Sleep -Milliseconds 600
+    $ns = @(Get-Names-AllWindows)
+    return @{ names = $ns; body = ($ns -join "`n") }
 }
 
-$extensionRule = $body -match "每日积分每天\s+00:00\s+发放[^\n]*有效期延长至\s+7\s*天"
+# 今日 +N 发放条目（旧明细信号，领取后积分明细里仍应出现）
 $entryPattern = "每日积分发放\s*\n" + [regex]::Escape($Today) +
     "\s+00:00\s*·\s*有效期至\s+" + [regex]::Escape($expectedExpiry) +
     "\s+24:00\s*\n\+" + [regex]::Escape([string]$ExpectedAmount) + '(?:\s|$)'
-$entry = [regex]::Match($body, $entryPattern)
-if (-not $entry.Success) {
-    $nearby = @($names | Where-Object {
-        $_ -match "每日积分发放|$([regex]::Escape($Today))|有效期至|^\+"
-    } | Select-Object -Last 12) -join " | "
-    Save-Result "pending" ("积分详情已打开，但未确认今日 +$ExpectedAmount 且有效期至 $expectedExpiry 24:00；页面: " + $nearby)
+
+$state = Read-Body
+$names = $state.names
+$body = $state.body
+
+# 2) 已领取判定：明细今日 +N 条目，或界面的「已领取」态（且不再有待领取按钮）
+function Test-AlreadyClaimed {
+    if ([regex]::Match($body, $entryPattern).Success) { return $true }
+    if ($body -match "今日积分已领取|已领取|今日已领") {
+        $btn = Find-ElementByName "^领取积分$" $true
+        if (-not $btn) { return $true }
+    }
+    return $false
 }
-if (-not $extensionRule) {
-    Save-Result "pending" ("已确认今日 +$ExpectedAmount、有效期至 $expectedExpiry 24:00，但未确认登录延长 7 天的规则文案")
+
+# 3) 滑块安全验证：一旦出现，立即停止并交还人工，绝不模拟/绕过
+if ($body -match "请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证") {
+    Save-Result "pending" ("已点击「领取积分」，客户端弹出滑块安全验证，需人工拖动完成；本脚本不模拟/不绕过验证。请在客户端完成滑块后用 credit.py record 入账 [granted] $ExpectedAmount")
 }
-$healNote = if ($script:healed) { "；经 a11y 自愈重启" } else { "" }
-Save-Result "ok" ("客户端积分详情确认：$Today 00:00 发放 +$ExpectedAmount，有效期至 $expectedExpiry 24:00；登录延长 7 天规则仍在 [granted] $ExpectedAmount$healNote")
+
+# 4) 已领取 → 成功
+if (Test-AlreadyClaimed) {
+    $entry = [regex]::Match($body, $entryPattern)
+    if ($entry.Success) {
+        Save-Result "ok" ("客户端积分明细确认：$Today 00:00 发放 +$ExpectedAmount，有效期至 $expectedExpiry 24:00 [granted] $ExpectedAmount")
+    }
+    Save-Result "already" ("客户端显示今日积分已领取（未在明细匹配到今日 +$ExpectedAmount 条目，按界面「已领取」态判成功）[granted] $ExpectedAmount")
+}
+
+# 5) 待领取 → 点「领取积分」，随后只判断「出滑块」或「已领取」，不判定其他成功
+$claimBtn = Find-ElementByName "^领取积分$" $true
+if ($claimBtn) {
+    $clicked = Invoke-Element $claimBtn
+    # 等待领取结果（滑块验证 / 已领取 / 明细条目）
+    $waitDeadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $waitDeadline) {
+        Start-Sleep -Seconds 1
+        $state = Read-Body
+        $names = $state.names
+        $body = $state.body
+        if ($body -match "请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证") {
+            Save-Result "pending" ("已点击「领取积分」，客户端弹出滑块安全验证，需人工拖动完成；本脚本不模拟/不绕过验证。请在客户端完成滑块后用 credit.py record 入账 [granted] $ExpectedAmount")
+        }
+        if (Test-AlreadyClaimed) {
+            $entry = [regex]::Match($body, $entryPattern)
+            if ($entry.Success) {
+                Save-Result "ok" ("已点击「领取积分」并确认明细：$Today 00:00 发放 +$ExpectedAmount，有效期至 $expectedExpiry 24:00 [granted] $ExpectedAmount")
+            }
+            Save-Result "already" ("已点击「领取积分」，界面显示今日积分已领取 [granted] $ExpectedAmount")
+        }
+    }
+    $nearby = @($names | Where-Object { $_ -match "领取|积分|安全|滑块|^\+" } | Select-Object -Last 12) -join " | "
+    Save-Result "pending" ("已点击「领取积分」，但未在 15s 内确认结果（既未出滑块也未显示已领取）；当前页面: " + $nearby + "。请人工确认领取状态")
+}
+
+# 6) 找不到「领取积分」按钮，也无已领取证据 —— 安全放弃，不重启客户端
+$nearbyAll = @($names | Select-Object -Last 20) -join " | "
+Save-Result "pending" ("未找到可点击的「领取积分」按钮，也无「今日已领取」证据（可能 a11y 树未就绪或页面改版）；本脚本不重启客户端。请手动打开客户端积分页确认领取状态后用 credit.py record 入账。当前可见: " + $nearbyAll)

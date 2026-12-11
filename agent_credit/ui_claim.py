@@ -631,12 +631,14 @@ def _claim_lobsterai() -> tuple[bool, str]:
 
 
 def _claim_xiaohuanxiong() -> tuple[bool, str]:
-    """Open client, then verify today's grant and extended expiry in points details.
+    """Open client, then claim / verify today's grant in points details.
 
-    This product has no sign-in button: opening a signed-in desktop client is
-    the daily grant. A click or a balance alone is not evidence, so the helper
-    requires today's dated +300 entry, the corresponding seven-day expiry, and
-    the client's displayed extension rule before returning success.
+    2026-12-11 机制变更：客户端不再「打开即发」，出现「领取积分」按钮（今日积分
+    待领取），点击后弹滑块安全验证。本 helper 跑 ui_claim_xiaohuanxiong.ps1：
+    附加已运行客户端 → 点「领取积分」→ 出滑块即停并返回 pending（待人工拖动），
+    绝不模拟/绕过验证（SAFETY 红线）；已领取则以积分明细今日 +N 条目或界面
+    「已领取」态为成功证据。脚本自身绝不重启客户端（已拆除 Restart-WithA11y），
+    关闭「本次新拉起实例」统一由这里按 PID 差集收尾。
     """
     if not SCRIPT_XIAOHUANXIONG_DETAILS.is_file():
         return False, f"缺少 {SCRIPT_XIAOHUANXIONG_DETAILS}"

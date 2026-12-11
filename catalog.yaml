@@ -539,18 +539,23 @@ accounts:
     validity_days: 7
     cap: null
     claim_policy: always
-    # 网页签为主；未登录时 exit 3，随后启动已安装的小浣熊桌面客户端。
-    # 客户端没有签到按钮：打开即签，必须点「可用积分」进详情，同时核对今日
-    # +300 发放条目、到期日（发放日+6 天）与登录延长 7 天规则才允许入账。
-    # 详情证据不足或客户端失败则保存 failed，不等待人工登录，整轮继续并非零退出。
+    # 网页签为主；未登录时 exit 3，随后启动已安装的小浣熊桌面客户端兜底。
+    # 【2026-12-11 机制变更】客户端不再「打开即发」，出现「领取积分」按钮
+    # （今日积分待领取，24:00 前领取、领取后可用 7 天），点击后弹滑块安全验证。
+    # 桌面兜底 ui_claim_xiaohuanxiong.ps1 改为：附加已运行客户端→点「领取积分」→
+    # 出滑块即停并返回 pending 待人工拖动，绝不模拟/绕过验证（SAFETY 红线）；
+    # 已领取则以积分明细今日 +300 条目 / 界面「已领取」态为成功证据。
+    # 该脚本 2026-12-11 已拆除 Restart-WithA11y（强杀客户端重启），a11y 缺失时
+    # 安全放弃，不再重启（避免误杀宿主 Box-Agent 依赖的小浣熊常驻 MCP 服务）。
     claim_mode: ui
     failure_is_error: true
     # 网页签（2026-11-16 接入实测跑通）：登录态在项目内持久 profile
     # data\webprofiles\xiaohuanxiong\，cookie 由 Edge 自己保管，本脚本不读
-    # 不解密（SAFETY 规则 1）。小浣熊「签到」= 当天带着登录态打开页面，
-    # 无领取按钮；脚本验证今日 00:00 的 +300 发放条目后 [granted] 300 入账。
-    # 登录态失效时脚本 exit 3 → 桌面客户端兜底（ui_claim_xiaohuanxiong.ps1
-    # 只打开积分详情，不点签到）；仍失败记 failed，不等待人工登录。
+    # 不解密（SAFETY 规则 1）。网页端「签到」= 当天带着登录态打开页面，
+    # 脚本验证今日 00:00 的 +300 发放条目后 [granted] 300 入账（网页端 2026-12-11
+    # 是否也改成手动领取待复核）。登录态失效时脚本 exit 3 → 桌面客户端兜底
+    # （ui_claim_xiaohuanxiong.ps1 点「领取积分」，出滑块交人工）；仍失败记
+    # failed/pending，不等待人工登录。
     # 解释器 2026-11-18 起指 %LOCALAPPDATA% 下的系统 Python（playwright 见
     # requirements.txt；虚拟化 AppData 会话 %LOCALAPPDATA% 同被虚拟化，照旧自动跳过）。
     requires: ["%LOCALAPPDATA%\\Programs\\Python\\Python312\\python.exe"]
@@ -558,7 +563,7 @@ accounts:
     command_timeout: 120
     capabilities: [office, docs]
     open_when_needed: true
-    notes: "【2026-11-29 桌面详情核对兜底】主人确认客户端也没有签到按钮，打开已登录客户端即完成当日发放。新增 scripts/ui_claim_xiaohuanxiong.ps1：启动/复用客户端→点 UIA「可用积分: N」→只读积分详情；必须同时匹配今日 00:00「每日积分发放 +300」、有效期至发放日+6 天 24:00、官方登录延长 7 天规则，缺一项即 pending/failed 不入账。01:00 实测详情为 2026-11-29 00:00 发放 +300、有效期至 12-05 24:00，路线返回 ok。网页未登录仍 exit 3 后走此兜底，不保留人工登录等待。失效条件：可用积分入口改名、积分明细日期/金额/到期格式改版、7 天规则变更。【2026-11-18 解释器迁出】与 MonkeyCode 同款：playwright 迁到系统 Python（见 requires 与仓库 requirements.txt），workbuddy 内置 Python 被自更新清空 site-packages 后当日晨签 failed。【2026-11-16 已接入网页签】claim_policy never_auto→always、claim_mode→external、command=scripts/web_claim_xiaohuanxiong.py（playwright 驱动系统 Edge + 项目内持久 profile）。面板结构实测：账户卡积分按钮(account-card-points)→积分面板（积分构成/赚取积分按钮）→明细区直接显示官方规则原话与逐日发放记录；无领取按钮，登录即完成。2026-11-16 实测脚本输出 [granted] 300、明细有效期至 11-22（7 天延长生效）。requires 指 workbuddy python（playwright 装在它里面）——顺带让虚拟化 AppData 会话自动跳过（其 %USERPROFILE% 展开为虚拟化路径、解释器不存在）。失效条件：account-card-points 类名改版 / 明细文案「每日积分发放」改版 / 规则原话变更。【2026-11-15 主人确认】网页端可签（主人实测）；有效期规则确认（原话见 validity_days 注释）：当天登录后 7 天有效。300/天 7 天可攒，价值评估上调。【2026-10-02 更新】每日积分改为**网页登录即领**（不是客户端），有效期为若干天（具体天数待主人确认，故 validity_days 置空）——原记「当日清零」可能有误。无手机客户端。"
+    notes: "【2026-12-11 机制变更+拆雷】客户端不再「打开即发」：出现「领取积分」按钮（今日积分待领取，24:00 前领取、领取后可用 7 天），点击后弹滑块安全验证。ui_claim_xiaohuanxiong.ps1 重写：附加已运行客户端→点「领取积分」→出滑块即停返回 pending 待人工拖动，绝不模拟/绕过验证（SAFETY 红线）；已领取以积分明细今日 +300 条目或界面「已领取」态为证据。同日拆除 Restart-WithA11y（强杀客户端再 --force-renderer-accessibility 重启）——它会误杀宿主 Box-Agent 依赖的小浣熊常驻 MCP 服务、把正在运行的助手一起带下线；a11y 缺失改为安全放弃，收尾关「本次新拉起实例」统一交 Python 按 PID 差集做。当日 +300 由主人手动完成签到后回填入账（granted 12-11、expires 12-18）。【2026-11-29 桌面详情核对兜底】主人确认客户端也没有签到按钮，打开已登录客户端即完成当日发放。新增 scripts/ui_claim_xiaohuanxiong.ps1：启动/复用客户端→点 UIA「可用积分: N」→只读积分详情；必须同时匹配今日 00:00「每日积分发放 +300」、有效期至发放日+6 天 24:00、官方登录延长 7 天规则，缺一项即 pending/failed 不入账。01:00 实测详情为 2026-11-29 00:00 发放 +300、有效期至 12-05 24:00，路线返回 ok。网页未登录仍 exit 3 后走此兜底，不保留人工登录等待。失效条件：可用积分入口改名、积分明细日期/金额/到期格式改版、7 天规则变更。【2026-11-18 解释器迁出】与 MonkeyCode 同款：playwright 迁到系统 Python（见 requires 与仓库 requirements.txt），workbuddy 内置 Python 被自更新清空 site-packages 后当日晨签 failed。【2026-11-16 已接入网页签】claim_policy never_auto→always、claim_mode→external、command=scripts/web_claim_xiaohuanxiong.py（playwright 驱动系统 Edge + 项目内持久 profile）。面板结构实测：账户卡积分按钮(account-card-points)→积分面板（积分构成/赚取积分按钮）→明细区直接显示官方规则原话与逐日发放记录；无领取按钮，登录即完成。2026-11-16 实测脚本输出 [granted] 300、明细有效期至 11-22（7 天延长生效）。requires 指 workbuddy python（playwright 装在它里面）——顺带让虚拟化 AppData 会话自动跳过（其 %USERPROFILE% 展开为虚拟化路径、解释器不存在）。失效条件：account-card-points 类名改版 / 明细文案「每日积分发放」改版 / 规则原话变更。【2026-11-15 主人确认】网页端可签（主人实测）；有效期规则确认（原话见 validity_days 注释）：当天登录后 7 天有效。300/天 7 天可攒，价值评估上调。【2026-10-02 更新】每日积分改为**网页登录即领**（不是客户端），有效期为若干天（具体天数待主人确认，故 validity_days 置空）——原记「当日清零」可能有误。无手机客户端。"
     mobile: false
     models_note: "日日新 SenseNova U1 / U1.5（原生统一多模态）【2026-10-22 官网：办公/代码小浣熊已合并为统一品牌】"
     rating:

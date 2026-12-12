@@ -270,6 +270,12 @@ def main() -> int:
 
     frames = []
 
+    def credits_page(text: str) -> bool:
+        # 2026-12-12：AutoClaw2 的积分页标题是「总剩余积分 / 奖励积分 / 积分概览」，
+        # 不再是旧版的「积分明细 / 总积分」，只认旧词会误判成 no_credits_page。
+        return any(k in text for k in
+                   ("积分明细", "总积分", "总剩余积分", "奖励积分", "积分概览"))
+
     def snap(tag: str) -> list[dict]:
         px, w, h = screen_shot(X, Y, W, H)
         p = OUTDIR / f"{tag}.png"
@@ -280,9 +286,17 @@ def main() -> int:
         return lines
 
     lines = snap("g0_current")
+    # 2026-12-12：AutoClaw2 打开即自动领取，首页会弹「每日签到 / 我知道了」；
+    # 这个浮层会挡住余额 chip 或让点击落到浮层上，先点掉再继续。
+    popup = next((ln for ln in lines if ln["text"].strip() == "我知道了"), None)
+    if popup:
+        log("dismiss daily check-in popup")
+        click(X + popup["x"] + popup["w"] / 2, Y + popup["y"] + popup["h"] / 2)
+        time.sleep(1.0)
+        lines = snap("g0d_dismiss")
     g0_lines = list(lines)  # 12-01 教训：滚动回顶后 OCR 可能丢 chip 行，保留首帧候选
     joined = "".join(ln["text"] for ln in lines)
-    on_credits = "积分明细" in joined or "总积分" in joined
+    on_credits = credits_page(joined)
 
     if not on_credits:
         # 可能停在积分页中部（页顶标题在视口外）：先向上滚回页顶再判一次
@@ -293,7 +307,7 @@ def main() -> int:
             time.sleep(0.9)
         lines = snap("g0b_top")
         joined = "".join(ln["text"] for ln in lines)
-        on_credits = "积分明细" in joined or "总积分" in joined
+        on_credits = credits_page(joined)
 
     if not on_credits:
         # 从首页/聊天页进设置：点右上角余额数字（左段，避开「去购买」）。
@@ -328,11 +342,31 @@ def main() -> int:
         time.sleep(3.0)
         lines = snap("g1_credits")
         joined = "".join(ln["text"] for ln in lines)
-        if "积分明细" not in joined and "总积分" not in joined:
+        if not credits_page(joined):
+            # 2026-12-12：AutoClaw2 的余额 chip 打开的是设置页，默认停在「通用」，
+            # 需要再点左侧「积分」leaf tab（catalog 记录 data-settings-tab=credits）。
+            tab = next((ln for ln in lines
+                        if ln["text"].strip() == "积分" and ln["x"] < W * 0.35), None)
+            if tab:
+                log(f"click 积分 settings tab @({tab['x']},{tab['y']})")
+                click(X + tab["x"] + tab["w"] / 2, Y + tab["y"] + tab["h"] / 2)
+                time.sleep(2.5)
+                lines = snap("g1b_credits_tab")
+                joined = "".join(ln["text"] for ln in lines)
+        if not credits_page(joined):
             log("not on credits page; abort")
             RESULT.write_text(json.dumps({"status": "no_credits_page", "frames": frames}, ensure_ascii=False, indent=2),
                               encoding="utf-8")
             return 3
+
+    # 2026-12-12：AutoClaw2 的积分页先显示「积分概览」汇总，逐条流水要点
+    # 「查看明细 >」才展开；不点它只能读到总额和最近到期时间。
+    detail = next((ln for ln in lines if "查看明细" in ln["text"]), None)
+    if detail:
+        log(f"click 查看明细 @({detail['x']},{detail['y']})")
+        click(X + detail["x"] + detail["w"] / 2, Y + detail["y"] + detail["h"] / 2)
+        time.sleep(2.5)
+        lines = snap("g1c_detail")
 
     # 1) 点「获得」过滤页签（精确等于「获得」的短行；「获得积分」是条目文案不是页签）
     earn_tab = next((ln for ln in lines

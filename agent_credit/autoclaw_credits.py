@@ -29,7 +29,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -125,11 +125,15 @@ def ensure_fresh_capture(run_capture: bool) -> dict:
 def parse_balance(frames: list[dict]) -> int | None:
     for fr in frames:
         lines = fr["lines"]
-        anchor = next((ln for ln in lines if ln["text"].strip() == "总积分"), None)
+        # 2026-12-12：AutoClaw2 的标题是「总剩余积分」，旧版才是「总积分」。
+        anchor = next((ln for ln in lines
+                       if "总积分" in ln["text"] or "总剩余积分" in ln["text"]), None)
         if not anchor:
             continue
+        # 新版数字在标题上方（1,200 @ y480，标题 @ y515），旧版在下方；
+        # 允许上下各 150px，取最近的一个数字。
         cands = [ln for ln in lines
-                 if anchor["y"] + 30 < ln["y"] < anchor["y"] + 170
+                 if anchor["y"] - 150 < ln["y"] < anchor["y"] + 170
                  and ln["x"] < anchor["x"] + 400
                  and RE_AMOUNT.match(ln["text"].strip())]
         if cands:
@@ -146,6 +150,79 @@ def parse_entries(frames: list[dict]) -> tuple[list[dict], list[str]]:
     for fr in frames:
         lines = sorted(fr["lines"], key=lambda ln: (ln["y"], ln["x"]))
         for e in lines:
+            # 2026-12-12 AutoClaw2 明细行格式：「已使用N．到期时间YYYY/MM/DD HH:MM:SS」，
+            # 右侧另有「剩余M」。发放额 = 已使用 + 剩余；有效期实测 7 天，用到期时间倒推发放日。
+            norm = e["text"].replace("／", "/").replace("：", ":").replace("．", ".")
+            mmeta = re.search(
+                r'已使用\s*([0-9,，]+).*?到期时间\s*(\d{4}/\d{2}/\d{2})\s*(\d{1,2}:\d{2}(?::\d{2})?)?',
+                norm)
+            if mmeta:
+                used = _to_int(mmeta.group(1))
+                if used is None:
+                    continue
+                try:
+                    exp_dt = datetime.strptime(mmeta.group(2), "%Y/%m/%d")
+                    if mmeta.group(3):
+                        hh, mm, ss = (mmeta.group(3).split(":") + ["0"])[:3]
+                        exp_dt = exp_dt.replace(hour=int(hh), minute=int(mm), second=int(ss))
+                except ValueError:
+                    continue
+                occ_dt = exp_dt - timedelta(days=7)
+                exp_iso = exp_dt.strftime("%Y-%m-%d %H:%M:%S")
+                occ_iso = occ_dt.strftime("%Y-%m-%d %H:%M:%S")
+                rem = None
+                best_rdy = None
+                for rline in lines:
+                    if rline is e or rline["x"] < e["x"] + 400:
+                        continue
+                    if abs(rline["y"] - e["y"]) > 60:
+                        continue
+                    mr = re.search(r'剩余\s*([0-9,，]+)', rline["text"])
+                    if not mr:
+                        continue
+                    v = _to_int(mr.group(1))
+                    if v is None:
+                        continue
+                    rdy = abs(rline["y"] - e["y"])
+                    if best_rdy is None or rdy < best_rdy:
+                        best_rdy, rem = rdy, v
+                amount = used + (rem or 0)
+                if amount <= 0:
+                    continue
+                desc = ""
+                desc_hit = ""
+                best_dy = None
+                best_hit_dy = None
+                for dline in lines:
+                    if dline is e or dline["y"] >= e["y"] - 6:
+                        continue
+                    if dline["x"] > e["x"] + 400:
+                        continue
+                    if e["y"] - dline["y"] > 80:
+                        continue
+                    t = dline["text"].strip()
+                    if (not t or t in UI_WORDS or t.startswith("剩余")
+                            or RE_DATETIME.search(t) or RE_AMOUNT.match(t)):
+                        continue
+                    dy = e["y"] - dline["y"]
+                    if "签到" in t:
+                        if best_hit_dy is None or dy < best_hit_dy:
+                            best_hit_dy, desc_hit = dy, t
+                        continue
+                    if best_dy is None or dy < best_dy:
+                        best_dy, desc = dy, t
+                if desc_hit:
+                    desc = desc_hit
+                key = (occ_iso, exp_iso, amount)
+                if key not in entries:
+                    entries[key] = {"occurred_at": occ_iso, "expires_at": exp_iso,
+                                    "amount": amount, "description": desc, "frames": [fr["tag"]]}
+                else:
+                    old = entries[key]
+                    old["frames"].append(fr["tag"])
+                    if len(desc) > len(old["description"]) and desc not in UI_WORDS:
+                        old["description"] = desc
+                continue
             exp_iso = _expiry_iso(e["text"])
             if not exp_iso:
                 continue

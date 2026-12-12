@@ -5,7 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -571,6 +571,8 @@ def set_balance(
     if amount > 0:
         expires_on = ledger.parse_date(expires) if expires else None
         entry = ledger.grant(data, acc["id"], amount, "snapshot", on, expires_on)
+    # UI 实读快照也是一次对账；更新最近对账时间，看板才不会还停在旧日期。
+    data["accounts"][acc["id"]]["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ledger.save(data)
     return {
         "account": acc,

@@ -165,9 +165,13 @@ $state = Read-Body
 $names = $state.names
 $body = $state.body
 
-# 2) 已领取判定：明细今日 +N 条目，或界面的「已领取」态（且不再有待领取按钮）
+# 2) 已领取判定：明细今日 +N 条目，或界面的「已领取」态，或「积分已到账」到账态
+#    （2026-12-12 实测：点「领取积分」成功后客户端显示「积分已到账 / 消耗 0 积分」，
+#    旧逻辑只认「已领取」漏了这个信号 → 领取成功却误报 pending/failed、漏记账。）
 function Test-AlreadyClaimed {
     if ([regex]::Match($body, $entryPattern).Success) { return $true }
+    # 「积分已到账」是领取成功后的明确到账态，单独即可判成功（带「消耗 N 积分」一起出现）
+    if ($body -match "积分已到账") { return $true }
     if ($body -match "今日积分已领取|已领取|今日已领") {
         $btn = Find-ElementByName "^领取积分$" $true
         if (-not $btn) { return $true }
@@ -193,8 +197,9 @@ if (Test-AlreadyClaimed) {
 $claimBtn = Find-ElementByName "^领取积分$" $true
 if ($claimBtn) {
     $clicked = Invoke-Element $claimBtn
-    # 等待领取结果（滑块验证 / 已领取 / 明细条目）
-    $waitDeadline = (Get-Date).AddSeconds(15)
+    # 等待领取结果（滑块验证 / 已领取 / 积分已到账 / 明细条目）。25s：00:13 那轮
+    # 15s 没等到「已领取」其实已到账，放宽窗口降低误报 pending。
+    $waitDeadline = (Get-Date).AddSeconds(25)
     while ((Get-Date) -lt $waitDeadline) {
         Start-Sleep -Seconds 1
         $state = Read-Body
@@ -211,8 +216,8 @@ if ($claimBtn) {
             Save-Result "already" ("已点击「领取积分」，界面显示今日积分已领取 [granted] $ExpectedAmount")
         }
     }
-    $nearby = @($names | Where-Object { $_ -match "领取|积分|安全|滑块|^\+" } | Select-Object -Last 12) -join " | "
-    Save-Result "pending" ("已点击「领取积分」，但未在 15s 内确认结果（既未出滑块也未显示已领取）；当前页面: " + $nearby + "。请人工确认领取状态")
+    $nearby = @($names | Where-Object { $_ -match "领取|积分|到账|安全|滑块|^\+" } | Select-Object -Last 12) -join " | "
+    Save-Result "pending" ("已点击「领取积分」，但未在 25s 内确认结果（既未出滑块、也未显示已领取/积分已到账）；当前页面: " + $nearby + "。请人工确认领取状态")
 }
 
 # 6) 找不到「领取积分」按钮，也无已领取证据 —— 安全放弃，不重启客户端

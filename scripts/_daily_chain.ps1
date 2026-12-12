@@ -219,13 +219,14 @@ try {
     # IDE 窗、等扩展 dump、登记），这里先对账；只有 dump 不是今天的才补开一次 IDE 窗。
     & $py -u "$root\credit.py" sync --only trae
     if ($LASTEXITCODE -ne 0) {
-        if ($statusOf.ContainsKey('trae') -and ($statusOf['trae'] -eq 'pending' -or $statusOf['trae'] -eq 'failed')) {
-            Write-Host ("Trae 本轮状态 " + $statusOf['trae'] + "，不补开 IDE 窗（拉明细不会改变领取结果）")
-        } else {
-            $fallbackRan = $true
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\trae_credit_sync.ps1"
-            & $py -u "$root\credit.py" sync --only trae
-        }
+        # 2026-12-12：sync 失败通常是 dump 还是昨天的。即便本轮签到 pending/failed，
+        # 余额也会因为当天用量变化而漂移；不补拉就会让台账/看板一直停在旧值。
+        # 所以不再按领取结果跳过，统一补开一次 IDE 窗拿新鲜 dump 再对账。
+        $traeStatus = if ($statusOf.ContainsKey('trae')) { [string]$statusOf['trae'] } else { 'unknown' }
+        Write-Host ("Trae 明细同步失败（本轮 " + $traeStatus + "），补开 IDE 窗拉新鲜 dump 校准余额")
+        $fallbackRan = $true
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\trae_credit_sync.ps1"
+        & $py -u "$root\credit.py" sync --only trae
     }
 
     # 看板：checkin 末尾已经刷过一次（含同样的对账数据）。只有补拉真的跑过、

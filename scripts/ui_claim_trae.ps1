@@ -1430,6 +1430,11 @@ function Find-AdMarker($lines) {
         # 只用强广告文案。「升级会员/立即升级」也是已签后的常驻推广卡，
         # 不能仅凭它判断有弹窗，否则会把窗口/侧栏的关闭控件误当广告关闭。
         if ($l.text -match '会员首月立减|限时优惠|促销活动|专属优惠') { return $l }
+        # 2026-12-12：促销卡会叠层——关掉「会员首月立减」后立刻出现「邀请好友得好礼」。
+        # 这些文案比强广告弱，只在左下侧栏区域认，避免误命中账户菜单里的同名项。
+        if ($l.text -match '邀请好友得好礼|邀请好友得积分|立即邀请|立即参加|立即参与') {
+            if ($l.x -lt [int]($winW * 0.35) -and $l.y -gt [int]($winH * 0.60)) { return $l }
+        }
     }
     return $null
 }
@@ -1439,9 +1444,11 @@ function Find-AdPixelClose($marker) {
     # 连通团，绝不扫描全窗/猜窗口关闭按钮；点击后仍由新 OCR 验证广告是否消失。
     if (-not $marker -or -not $script:ShotBmp) { return $null }
     $bmp = $script:ShotBmp
-    # 标题只占卡片宽度的一小半，x 在标题右侧约 170px；卡片宽度随窗口缩放。
+    # 标题只占卡片宽度的一小半，x 在标题右侧约 170~240px；卡片宽度随窗口缩放。
+    # 2026-12-12：原来上限用 winW*0.24（2880 窗=691），把侧栏更右侧的滚动条/图标
+    # （@759,1325）当成「最右」的关闭键，真正的 X（@536,1304）反被跳过。
     $x1 = [Math]::Max(0, [int]($marker.x + $marker.w + 20))
-    $x2 = [Math]::Min($bmp.Width - 1, [int]($marker.x + [Math]::Max($marker.w + 300, $winW * 0.24)))
+    $x2 = [Math]::Min($bmp.Width - 1, [int]($marker.x + [Math]::Max($marker.w + 260, 320)))
     $y1 = [Math]::Max(0, [int]($marker.y - 16))
     $y2 = [Math]::Min($bmp.Height - 1, [int]($marker.y + $marker.h + 24))
     if ($x2 -le $x1 -or $y2 -le $y1) { return $null }
@@ -1492,7 +1499,7 @@ function Find-AdCloseControl($lines, $marker) {
     # 1528,782 的关闭图标，连点三次广告仍在。这里用广告标题锚定局部边界。
     $smallX = @()
     $xMin = [int]($marker.x + $marker.w + 20)
-    $xMax = [int]($marker.x + [Math]::Max($marker.w + 300, $winW * 0.24))
+    $xMax = [int]($marker.x + [Math]::Max($marker.w + 260, 320))
     $yMin = [int]($marker.y - 16)
     $yMax = [int]($marker.y + $marker.h + 24)
     foreach ($l in $lines) {
@@ -1546,7 +1553,7 @@ function Close-AdOverlays {
     # 没有广告时只读一帧并立即返回，不发送无关 ESC/点击。每处理一层都重新 OCR，
     # 绝不复用旧帧连续点多个控件；最多只确认并处理三个明确广告层。
     $adSeen = $false
-    for ($layer = 1; $layer -le 3; $layer++) {
+    for ($layer = 1; $layer -le 4; $layer++) {
         $adLines = @(Get-OcrLines)
         $marker = Find-AdMarker $adLines
         if (-not $marker) {
@@ -1563,6 +1570,17 @@ function Close-AdOverlays {
         # 消息，强制 UIA Invoke，失败再移回屏内做一次真实点击。
         [void](Click-At ($cl.x + [int]($cl.w / 2)) ($cl.y + [int]($cl.h / 2)) -SkipSynth)
         Start-Sleep -Milliseconds 800
+        # 2026-12-12：像素连通团仍可能选偏。首点后广告还在时，再按卡片右上角
+        # 的相对位置补点一次（实测 X 在 0.186W、标题行上方 6px）。
+        if ($info.Kind -eq 'small-x-pixel') {
+            $after = @(Get-OcrLines)
+            if (Find-AdMarker $after) {
+                $fx = [int]($winW * 0.186); $fy = [int]($info.Marker.y - 6)
+                [void](Log ("ad-overlay: 首点未关掉，补点相对右上角 @" + $fx + "," + $fy))
+                [void](Click-At $fx $fy -SkipSynth)
+                Start-Sleep -Milliseconds 800
+            }
+        }
     }
     $adLines = @(Get-OcrLines)
     $marker = Find-AdMarker $adLines
@@ -1882,9 +1900,9 @@ function Invoke-TraeWindowClaim {
             $lines = @(Get-OcrLines)
             Dump-Ocr $lines "trae-ad-unresolved"
             Save-Shot "00-ad-unresolved"
-            $detail = '检测到明确广告层，但关闭后广告标记/关闭控件仍未消失；未继续点击签到相关控件'
-            if ($Explore) { return New-TraeClaimResult 'explore' $detail }
-            return New-TraeClaimResult 'pending' $detail
+            # 2026-12-12：促销卡通常只在账户行上方，不覆盖底部账户条。关闭失败
+            # 也要继续尝试头像菜单，不能再因为「广告还在」直接放弃当天签到。
+            [void](Log "warn: 广告层未能确认关闭，继续尝试账户条（广告通常不覆盖底部账户行）")
         }
         Start-Sleep -Seconds 2
         [void](Log "step: OCR 首页")

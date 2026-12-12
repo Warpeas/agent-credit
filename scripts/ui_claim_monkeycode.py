@@ -1153,6 +1153,15 @@ def api_checked_in(jar: str) -> bool:
                     .get("checked_in"))
 
 
+def _is_auth_error(exc: Exception) -> bool:
+    """401/403 是登录态失效，不是「签到没成功」，要单独上报。"""
+    code = getattr(exc, "code", None)
+    if code in (401, 403):
+        return True
+    text = str(exc)
+    return any(k in text for k in ("401", "403", "Unauthorized", "Forbidden"))
+
+
 def content_ink(img) -> int:
     """内容区「非纯色像素」占比×1000，衡量 webview 画了多少东西。
 
@@ -1320,19 +1329,30 @@ def main() -> int:
             uia_status, uia_detail = uia_outcome
             if uia_status in ("already", "claimed", "clicked"):
                 # 界面证据只进 detail；是否入账仍以接口为准（项目硬规则）。
+                auth_expired = False
                 try:
                     api_ok = api_checked_in(jar)
                 except Exception as e:  # noqa: BLE001
                     api_ok = False
+                    auth_expired = _is_auth_error(e)
                     uia_detail += f"；接口复核失败: {e}"
                 if api_ok:
                     status = "already" if uia_status == "already" else "ok"
                     detail = f"{uia_detail}；接口确认 checked_in=true"
+                elif auth_expired:
+                    # 401/403 不是签到失败：界面已确认「今日已签到」，只是接口
+                    # 登录态失效，无法复核余额/入账。单独报 login_expired。
+                    status = "login_expired"
+                    detail = (f"登录态失效：{uia_detail}；接口 401/403，无法复核，不入账；"
+                              "请重新登录 MonkeyCode 后再签到")
                 else:
                     status = "pending"
                     detail = f"{uia_detail}；接口未确认，不入账"
             else:
-                status, detail = "pending", uia_detail
+                if uia_status == "login_required":
+                    status, detail = "login_expired", uia_detail
+                else:
+                    status, detail = "pending", uia_detail
             _cleanup(launched_by_us, prev_foreground)
             write_result(status, detail)
             log(f"result status={status} detail={detail}")
@@ -1514,8 +1534,8 @@ def main() -> int:
         # 账号页。这里再找二维码的大块深色连通区；命中就绝不点签到。
         if looks_like_login_page((px, w, h)):
             write_png(LOGDIR / "_monkey_account.png", px, w, h)
-            write_result("pending",
-                         "检测到二维码登录页（登录态已失效），未点击签到，不入账")
+            write_result("login_expired",
+                         "登录态失效：检测到二维码登录页，未点击签到，不入账；请重新登录后再签到")
             log("result status=pending detail=login page detected")
             return 2
 

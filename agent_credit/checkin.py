@@ -45,7 +45,7 @@ last_gate: Decision | None = None
 class CheckinResult:
     account_id: str
     name: str
-    status: str  # ok | skipped | pending | failed
+    status: str  # ok | skipped | pending | failed | login_expired
     detail: str
     amount: int = 0
     # 结果产生时刻：汇总打印时能看出这一条是在第几秒落定的
@@ -343,6 +343,13 @@ def checkin(
                 trace.note(f"{acc['name']} 跳过：主人按 N/Esc，UI 兜底也不走", label=tag)
                 continue
             ok, detail = ui_claim(acc["id"])
+            if not ok and ("登录态失效" in detail or "login_expired" in detail):
+                # 401/403 是登录态问题，不是「今天没签上」。单独报 login_expired，
+                # 别混进 pending/failed，也不提示「手动签到 100」误导主人。
+                results.append(CheckinResult(
+                    acc["id"], acc["name"], "login_expired",
+                    f"登录态失效：{detail}。请重新登录 {acc['name']} 后再签到"))
+                continue
             if ok:
                 # UI 脚本也可以用 detail 里的 `[granted] N` 上报实发额
                 # （Trae 靠菜单余额差算出来）。catalog 的 daily_amount 是预估，

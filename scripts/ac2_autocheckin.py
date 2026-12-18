@@ -10,13 +10,15 @@ popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不
   3. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
      → 关掉自己拉起的实例（只杀自己的 PID 树，绝不碰主人在用的实例）
   4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
-输出 logs/ac2_autocheckin_last.json；退出码：0 已领或已在跑；2 不确定；3 让位；4 杀开关。
+输出 logs/ac2_autocheckin_last.json；退出码：0 已领或已在跑；2 不确定；3 让位；
+4 杀开关；1 未安装/启动失败（detail 里写明已尝试的路径）。
 """
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
 import re
 import subprocess
 import sys
@@ -28,10 +30,6 @@ LOGDIR = ROOT / "logs"
 RESULT = LOGDIR / "ac2_autocheckin_last.json"
 OFF_SWITCH = LOGDIR / "ac2_autocheckin_off.txt"
 PROC = "AutoClaw2.exe"
-_EXE_CANDIDATES = (
-    str(Path(r"C:\Users\Hunter\AppData\Local\Programs\AutoClaw2\AutoClaw2.exe")),
-)
-EXE = next((p for p in _EXE_CANDIDATES if Path(p).exists()), _EXE_CANDIDATES[-1])
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -80,8 +78,49 @@ def today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
+def _user_dir(env_name: str) -> Path | None:
+    """按环境变量解析用户目录，变量缺失时退回 %USERPROFILE% 的标准布局。
+
+    以前这里写死 C:\\Users\\Hunter\\...，换台机器必然 WinError 2。
+    返回 None 表示既没有该环境变量也没有 USERPROFILE —— 上层给出明确错误。
+    """
+    raw = os.environ.get(env_name)
+    if raw:
+        return Path(raw)
+    home = os.environ.get("USERPROFILE")
+    if not home:
+        return None
+    sub = {"LOCALAPPDATA": ("AppData", "Local"),
+           "APPDATA": ("AppData", "Roaming")}.get(env_name)
+    return Path(home).joinpath(*sub) if sub else Path(home)
+
+
+def exe_candidates() -> list[Path]:
+    out: list[Path] = []
+    local = _user_dir("LOCALAPPDATA")
+    if local:
+        out.append(local / "Programs" / "AutoClaw2" / "AutoClaw2.exe")
+    roaming = _user_dir("APPDATA")
+    if roaming:
+        out.append(roaming / "AutoClaw2" / "AutoClaw2.exe")
+    return out
+
+
+def client_exe() -> tuple[Path | None, list[Path]]:
+    """返回 (存在的客户端路径 | None, 所有尝试过的候选路径)。"""
+    cands = exe_candidates()
+    for p in cands:
+        if p.is_file():
+            return p, cands
+    return None, cands
+
+
 def ldb_dirs() -> list[Path]:
-    base = Path(r"C:\Users\Hunter\AppData\Roaming\AutoClaw-official\Partitions")
+    """AutoClaw2 账号分区 leveldb；目录不存在时返回空列表（不抛异常）。"""
+    roaming = _user_dir("APPDATA")
+    if not roaming:
+        return []
+    base = roaming / "AutoClaw-official" / "Partitions"
     out = []
     if base.is_dir():
         for ls in base.rglob("Local Storage"):
@@ -165,11 +204,27 @@ def main() -> int:
         _write(result)
         return 3
 
-    log(f"launching {EXE} (idle={idle}s, minimized)")
+    exe, candidates = client_exe()
+    if exe is None:
+        tried = " ; ".join(str(p) for p in candidates) or "（LOCALAPPDATA/APPDATA/USERPROFILE 均不可用）"
+        result["status"] = "not_installed"
+        result["detail"] = f"未找到 AutoClaw2.exe；已尝试: {tried}"
+        log("client not found, skip: " + tried)
+        _write(result)
+        return 1
+
+    log(f"launching {exe} (idle={idle}s, minimized)")
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = 6  # SW_MINIMIZE
-    proc = subprocess.Popen([EXE], close_fds=True, startupinfo=startup)
+    try:
+        proc = subprocess.Popen([str(exe)], close_fds=True, startupinfo=startup)
+    except OSError as exc:
+        result["status"] = "launch_failed"
+        result["detail"] = f"启动 {exe} 失败: {exc}"
+        log(result["detail"])
+        _write(result)
+        return 1
     my_pid = int(proc.pid)
     t0 = time.time()
     claimed = False

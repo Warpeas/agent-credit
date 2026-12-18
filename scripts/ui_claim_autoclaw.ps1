@@ -6,7 +6,10 @@ param(
     # 方案甲（2026-10-21 拍板）：签到全程把窗口停到屏外——识别走 PrintWindow
     # （对屏外窗口有效），点击分三级：合成消息 → UIA Invoke → 移回屏内真实点击
     # （光标保存/恢复，暴露面 ~100ms）。传 -Offscreen:$false 退回旧行为。
-    [bool]$Offscreen = $true
+    [bool]$Offscreen = $true,
+    # 签到卡渲染预算（秒）。卡片是云端下发 + 列表懒加载，30s 不够；
+    # 默认 90s，页面仍在加载时脚本内部还会再续（最多 +45s）。
+    [int]$CardWaitSec = 90
 )
 $root = Split-Path -Parent $PSScriptRoot
 $logPath = "$root\logs\ps1_autoclaw.log"
@@ -650,6 +653,15 @@ function Send-SynthEsc {
     [Cap32]::SendMessageTimeout($hwnd, 0x0101, [UIntPtr]::new([uint64]0x1B), [IntPtr]::Zero, 0, 1000, [ref]$res) | Out-Null
 }
 
+function Send-SynthPageKey([int]$vk) {
+    # PageDown(0x22)/PageUp(0x21) 的屏外版本：同样直投消息队列，不碰用户前台。
+    # 只用于活动页「卡片还没渲染」时触发列表懒加载，不改变任何领取状态。
+    $res = [IntPtr]::Zero
+    [Cap32]::SendMessageTimeout($hwnd, 0x0100, [UIntPtr]::new([uint64]$vk), [IntPtr]::Zero, 0, 1000, [ref]$res) | Out-Null
+    Start-Sleep -Milliseconds 80
+    [Cap32]::SendMessageTimeout($hwnd, 0x0101, [UIntPtr]::new([uint64]$vk), [IntPtr]::Zero, 0, 1000, [ref]$res) | Out-Null
+}
+
 function Invoke-AtPoint([int]$ax, [int]$ay) {
     # 方案甲 M2（第二级）：UIA InvokePattern。COM 与窗口位置无关，屏外也能
     # Invoke。找 BoundingRectangle 包含目标点且支持 Invoke 的最小元素。
@@ -912,43 +924,85 @@ if (-not $anchor) {
     }
     Log ("step: 点开入口 " + $entry.text)
     $beforeSig = Get-SigSet $lines
-    Click-At ($entry.x + [int]($entry.w / 2)) ($entry.y + [int]($entry.h / 2))
+    $entryX = $entry.x + [int]($entry.w / 2)
+    $entryY = $entry.y + [int]($entry.h / 2)
+    Click-At $entryX $entryY
 
-    # 灵感中心的卡片是云端下发的，冷启动后常常要十几秒才渲染出来。
-    # 只等一轮 6 秒会在「页面已切换、卡片还没到」时误判成找不到入口。
+    # 灵感中心的卡片是云端下发的，冷启动/网络慢时常常要几十秒才渲染出来。
+    # 2026-12-18：连续 6 天在「点入口后 30s」判 pending，实况就是等得太短，
+    # 加上入口点击偶尔被 CEF 吞掉（页面纹丝不动）。现在不缩短等待，改成：
+    #   1) 默认等满 $CardWaitSec（90s），每 5s 一轮 OCR；
+    #   2) 20s / 45s 各重试一次入口（真实点击，仅当入口还在屏幕上）；
+    #   3) 看到「近期活动 / 赚积分任务」说明已在活动页，发 PageDown 触发列表懒加载；
+    #   4) 页面出现「加载中 / 正在加载」时额外续 15s（最多 +45s）。
     $anchor = $null
-    $samePageChecked = $false
-    $entryRetried = $false
-    foreach ($round in 1..6) {
+    $entryRetriedOnce = $false
+    $reopenAt = @(20, 45)
+    $reopened = 0
+    $reopenTotal = 0
+    $scrolled = $false
+    $extraWait = 0
+    $startedAt = Get-Date
+    $deadline = $startedAt.AddSeconds($CardWaitSec)
+    $round = 0
+    while ((Get-Date) -lt $deadline) {
+        $round++
         Start-Sleep -Seconds 5
         Close-AdOverlays
         $lines = Get-OcrLinesSafe
         if ($null -eq $lines) { continue }
-        if (-not $samePageChecked) {
-            $samePageChecked = $true
-            if (Test-SamePage $beforeSig $lines) {
-                if (-not $entryRetried) {
-                    # 合成消息对导航不生效（2026-10-22 v2.1.0 实测），移回窗口真实点一次。
-                    # 不走 UIA：CEF a11y 被禁用，Invoke 必失败。
-                    $entryRetried = $true
-                    Log "step: 入口点击未生效，改真实点击重试一次"
-                    Click-At ($entry.x + [int]($entry.w / 2)) ($entry.y + [int]($entry.h / 2)) -SkipSynth -SkipUia
-                    $samePageChecked = $false
-                    continue
-                }
-                Dump-Ocr $lines "pending-点入口后页面无变化"
-                Out-Json "pending" ("点击「" + $entry.text + "」后页面无变化：点击未生效。未提权时输入会被 UIPI 丢弃，请用 scripts\run_claim_only.py（ShellExecuteW runas）提权跑")
-            }
-        }
+        $elapsed = [int]((Get-Date) - $startedAt).TotalSeconds
         # 严格匹配：不能用 Contains，首页「每日签到赚积分」这类引导文案会假阳性命中
-        Log ("step: 等签到卡渲染 round=" + $round)
+        Log ("step: 等签到卡渲染 round=" + $round + " elapsed=" + $elapsed + "s")
         $anchor = Find-CheckinAnchor $lines
         if ($anchor) { break }
+
+        # 入口点击没生效（页面纹丝不动）或长时间不出卡片：重试入口。
+        # 只在入口还看得见时点，避免页面已切换后乱点。
+        $entryNow = Find-WordHit $lines "灵感与活动"
+        if (-not $entryNow) { $entryNow = Find-Line $lines "灵感与活动" }
+        $needReopen = $false
+        if (-not $entryRetriedOnce -and (Test-SamePage $beforeSig $lines)) {
+            $entryRetriedOnce = $true
+            $needReopen = $true
+        }
+        elseif ($reopened -lt $reopenAt.Count -and $elapsed -ge $reopenAt[$reopened]) {
+            $reopened++
+            $needReopen = $true
+        }
+        if ($needReopen -and $entryNow) {
+            $reopenTotal++
+            Log ("step: 重新点入口（round=" + $round + "，elapsed=" + $elapsed + "s）")
+            Click-At ($entryNow.x + [int]($entryNow.w / 2)) ($entryNow.y + [int]($entryNow.h / 2)) -SkipSynth -SkipUia
+            Start-Sleep -Seconds 2
+            continue
+        }
+
+        # 已在活动页但卡片还没出来：活动列表是懒加载的，滚一屏再 OCR。
+        $actMarker = Find-Line $lines "近期活动"
+        if (-not $actMarker) { $actMarker = Find-Line $lines "赚积分任务" }
+        if (-not $scrolled -and $actMarker) {
+            $scrolled = $true
+            Log ("step: 活动页已到但签到卡未渲染，PageDown 触发懒加载（elapsed=" + $elapsed + "s）")
+            Send-SynthPageKey 0x22
+            Start-Sleep -Seconds 2
+            continue
+        }
+
+        $loadingLine = $null
+        foreach ($l in $lines) {
+            if ($l.text -match '加载中|正在加载|Loading') { $loadingLine = $l; break }
+        }
+        if ($loadingLine -and $extraWait -lt 45) {
+            $extraWait += 15
+            $deadline = $deadline.AddSeconds(15)
+            Log ("step: 页面仍在加载（" + $loadingLine.text + "），等待续 15s（累计 +" + $extraWait + "s）")
+        }
         Dump-Ocr $lines ("inspiration-loading-round" + $round)
     }
     if (-not $anchor) {
-        $peek = ($lines | Select-Object -First 10 | ForEach-Object { $_.text }) -join "/"
-        Out-Json "pending" ("点击入口后 30s 内仍未渲染出「每日签到」，当前页面: " + $peek)
+        $peek = ($lines | Select-Object -First 12 | ForEach-Object { $_.text }) -join "/"
+        Out-Json "pending" ("点击入口后 " + $CardWaitSec + "s（含重试入口 " + $reopenTotal + " 次、滚动=" + $scrolled + "、续等 +" + $extraWait + "s）仍未渲染出「每日签到」，当前页面: " + $peek)
     }
 }
 

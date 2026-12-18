@@ -140,12 +140,14 @@ def _claim_autoclaw() -> tuple[bool, str]:
         "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \""
         + str(SCRIPT_AUTOCLAW_OCR) + "\" -OutFile \"" + str(result_path) + "\""
     )
-    trace.note("请求 UAC 提权运行 AutoClaw 签到脚本（超时 180s）")
+    trace.note("请求 UAC 提权运行 AutoClaw 签到脚本（超时 300s）")
     ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell", args, None, 0)
     if ret <= 32:
         return False, "UAC 未确认，AutoClaw 自动签到需要提权才能点击（可手动签到后 record 入账）"
     trace.note("提权窗口已拉起，等待结果文件…")
-    return _wait_elevated(SCRIPT_AUTOCLAW_OCR, result_path, 180)
+    # 2026-12-18：签到卡是云端下发 + 列表懒加载，脚本内等待从 30s 放宽到 90s
+    # （还会重试入口/滚动），外层等待同步放宽，别在卡片刚出来前把进程掐掉。
+    return _wait_elevated(SCRIPT_AUTOCLAW_OCR, result_path, 300)
 
 
 def _run_elevated_ps1(script: Path, result_path: Path, timeout: int = 240) -> tuple[bool, str]:

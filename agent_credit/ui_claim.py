@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -315,12 +315,36 @@ def _claim_trae() -> tuple[bool, str]:
     ok, detail = _run_ps1(SCRIPT_TRAE_OCR, LOG_DIR / "trae_claim.json",
                           timeout=300, process_name=TRAE_PROCESS, exe_path=exe_path,
                           extra_args=extra)
+    state = _read_status(LOG_DIR / "trae_claim.json") or ("ok" if ok else "pending")
+    # 2026-12-18 跨机器：另一台先签掉时，本机常见「卡片点了但抓不到已领取反馈」
+    # → pending。客户端扩展导出的签到快照 checkinSnapshot.checkedIn 是权威判定
+    # （beijingDayKey=今天），命中就按 already 入账，不再把 last_claim 停在旧日期。
+    # 只在失败分支做，签成功不额外开窗。
+    sync_ran = False
+    sync_ok = False
+    sync_detail = ""
+    if not ok:
+        already, evidence = _trae_already_today()
+        if not already:
+            sync_ok, sync_detail = _sync_trae_credits()
+            sync_ran = True
+            if sync_ok:
+                already, evidence = _trae_already_today()
+            else:
+                trace.note(f"Trae 已签复核：拉取积分明细失败（{sync_detail}）")
+        if already:
+            detail = f"服务端签到快照确认今日已签到（{evidence}），未重复点击"
+            ok = True
+            state = "already"
+        else:
+            trace.note(f"Trae 未确认已签：{evidence}")
     # 2026-10-29：合并「签到 + 积分明细」。以前每日链路签完要再开一次 IDE 窗
     # （Ctrl+Shift+N）才能拿到逐条过期，多一轮开关窗口、多一次前台争抢。
     # 现在领取成功后趁同一个客户端还在，直接把 IDE 窗开出来、等 dump、登记、关窗。
     # 失败只记一笔，不改领取结果；链路的 sync 兜底会再试。
     if ok:
-        sync_ok, sync_detail = _sync_trae_credits()
+        if not sync_ran:
+            sync_ok, sync_detail = _sync_trae_credits()
         detail += ("；积分明细已拉取（随本次对账登记）" if sync_ok
                    else f"；积分明细未拉取（{sync_detail}）")
     if cold_started:
@@ -329,8 +353,34 @@ def _claim_trae() -> tuple[bool, str]:
             _kill_tree(launched)
             detail += "；已关闭本次启动的客户端"
     if not ok:
-        return False, f"{detail}（启动日志: {note}）"
-    return True, detail
+        return False, f"{detail}（启动日志: {note}）", state
+    return True, detail, state
+
+
+def _trae_already_today() -> tuple[bool, str]:
+    """客户端签到快照是否已把「今天」标为已签（只读 dump，不解密、不注入）。
+
+    返回 (是否已签, 证据说明)。快照不是今天的 / 解析失败时返回 False + 原因，
+    调用方据此保持 pending，绝不把旧快照当今天的证据。
+    """
+    from . import trae_credits
+
+    try:
+        parsed = trae_credits.parse_dump(trae_credits.load_dump())
+    except Exception as exc:  # noqa: BLE001 - 任何读取失败都只是「判不了」
+        return False, f"没有可用的客户端快照：{exc}"
+    refusal = trae_credits.freshness_refusal(parsed)
+    if refusal:
+        return False, refusal
+    if parsed.get("day_key") != date.today().isoformat():
+        return False, f"快照 dayKey={parsed.get('day_key')} 不是今天"
+    if not parsed.get("claimed_today"):
+        return False, "快照 checkedIn=false"
+    return True, (
+        f"checkedIn=true, dayKey={parsed.get('day_key')}, "
+        f"credits={parsed.get('claim_credits')}, extra={parsed.get('claim_extra')}, "
+        f"余额={parsed.get('total')}"
+    )
 
 
 def _sync_trae_credits() -> tuple[bool, str]:
@@ -637,9 +687,9 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
 
     2026-12-11 机制变更：客户端不再「打开即发」，出现「领取积分」按钮（今日积分
     待领取），点击后弹滑块安全验证。本 helper 跑 ui_claim_xiaohuanxiong.ps1：
-    附加已运行客户端 → 点「领取积分」→ 出滑块即停并返回 pending（待人工拖动），
-    绝不模拟/绕过验证（SAFETY 红线）；已领取则以积分明细今日 +N 条目或界面
-    「已领取」态为成功证据。脚本自身绝不重启客户端（已拆除 Restart-WithA11y），
+    附加已运行客户端 → 点「领取积分」→ 出滑块即停并返回 manual（需要人工
+    拖动），绝不模拟/绕过验证（SAFETY 红线）；已领取则以积分明细今日 +N 条目或
+    界面「已领取」态为成功证据。脚本自身绝不重启客户端（已拆除 Restart-WithA11y），
     关闭「本次新拉起实例」统一由这里按 PID 差集收尾。
     """
     if not SCRIPT_XIAOHUANXIONG_DETAILS.is_file():
@@ -718,30 +768,50 @@ def has_ui_route(account_id: str) -> bool:
     return account_id in UI_ROUTE_IDS or account_id in RECIPES
 
 
-def claim(account_id: str) -> tuple[bool, str]:
-    """Drive the installed desktop client. True only if UI reports claimed/already."""
+def _claim_state(result_path: Path, ok: bool) -> str:
+    """ps1/py 助手写的结果文件里原始 status（ok/already/pending/manual/...）。
+
+    没有结果文件时按 (ok ? ok : pending) 兜底，保持旧行为。
+    """
+    status = _read_status(result_path)
+    return status or ("ok" if ok else "pending")
+
+
+def claim(account_id: str) -> tuple[bool, str, str]:
+    """Drive the installed desktop client.
+
+    返回 (ok, detail, state)。ok 为 True 表示「今日已签」——`already` 也算成功
+    （跨机器时另一台先签、本机只补台账）；state 是原始状态，供 checkin 区分
+    already / manual（需要人工处理）。
+    """
     if account_id == "autoclaw":
-        return _claim_autoclaw()
+        ok, detail = _claim_autoclaw()
+        return ok, detail, _claim_state(LOG_DIR / "autoclaw_claim.json", ok)
     if account_id == "minimax":
-        return _claim_minimax()
+        ok, detail = _claim_minimax()
+        return ok, detail, _claim_state(LOG_DIR / "minimax_claim.json", ok)
     if account_id == "lobsterai":
-        return _claim_lobsterai()
+        ok, detail = _claim_lobsterai()
+        return ok, detail, _claim_state(LOG_DIR / "lobsterai_claim.json", ok)
     if account_id == "trae":
         return _claim_trae()
     if account_id == "qodercn":
-        return _claim_qodercn()
+        ok, detail = _claim_qodercn()
+        return ok, detail, _claim_state(LOG_DIR / "qodercn_claim.json", ok)
     if account_id == "xiaohuanxiong":
-        return _claim_xiaohuanxiong()
+        ok, detail = _claim_xiaohuanxiong()
+        return ok, detail, _claim_state(LOG_DIR / "xiaohuanxiong_claim.json", ok)
     if account_id == "monkeycode_credit":
-        return _claim_monkeycode()
+        ok, detail = _claim_monkeycode()
+        return ok, detail, _claim_state(LOG_DIR / "monkeycode_claim.json", ok)
     recipe = RECIPES.get(account_id)
     if recipe is None:
-        return False, "无 UI 配方"
+        return False, "无 UI 配方", "failed"
     exe = find_exe(account_id)
     if exe is None:
-        return False, "未找到客户端，请手动打开后签到"
+        return False, "未找到客户端，请手动打开后签到", "pending"
     if not SCRIPT.is_file():
-        return False, f"缺少 {SCRIPT}"
+        return False, f"缺少 {SCRIPT}", "failed"
 
     launched = False
     if not _has_main_window(recipe["process"]):
@@ -773,20 +843,20 @@ def claim(account_id: str) -> tuple[bool, str]:
 
     rc, out = trace.stream(cmd, label="ui_claim", timeout=90)
     if rc is None:
-        return False, "UI 签到超时"
+        return False, "UI 签到超时", "pending"
 
     payload = _last_json(out)
     if not payload:
         err = out.strip()[-300:]
-        return False, f"UI 脚本无结果 {err or rc}"
+        return False, f"UI 脚本无结果 {err or rc}", "failed"
 
     status = str(payload.get("status") or "")
     detail = str(payload.get("detail") or status)
     if launched:
         detail = f"已启动客户端；{detail}"
     if status in ("ok", "already"):
-        return True, detail
-    return False, detail
+        return True, detail, status
+    return False, detail, status or "pending"
 
 
 def _tasklist_pids(process_names: list[str]) -> set[int] | None:

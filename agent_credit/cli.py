@@ -116,7 +116,7 @@ def _run_checkin(args: argparse.Namespace) -> int:
         gate_sec=args.gate_sec,
         gate_enabled=not args.no_gate,
     )
-    pending = failed = ok = skipped = 0
+    pending = failed = ok = skipped = manual = 0
     for r in results:
         if r.status == "skipped":
             # 跳过的在循环里已经实时打过一行，汇总里再打一遍纯属噪音
@@ -128,6 +128,8 @@ def _run_checkin(args: argparse.Namespace) -> int:
         )
         if r.status == "pending":
             pending += 1
+        elif r.status == "manual":
+            manual += 1
         elif r.status == "failed":
             failed += 1
         elif r.status == "ok":
@@ -136,23 +138,25 @@ def _run_checkin(args: argparse.Namespace) -> int:
             skipped += 1
     if args.open:
         for r in results:
-            if r.status != "pending":
+            if r.status not in ("pending", "manual"):
                 continue
             try:
                 exe = launch(r.account_id)
                 trace.note(f"已打开 {r.name}: {exe}")
             except FileNotFoundError:
                 trace.note(f"未安装或未知路径：{r.name}，请手动打开")
-    trace.note(f"汇总：ok {ok} / skipped {skipped} / pending {pending} / failed {failed}")
+    trace.note(
+        f"汇总：ok {ok} / skipped {skipped} / pending {pending}"
+        f" / manual {manual} / failed {failed}")
     trace.note(f"总耗时 {trace.elapsed_at(time.time())}s")
-    if pending or failed:
+    if pending or manual or failed:
         trace.note(f"明细日志：{trace.init()}")
     if args.hold > 0:
         trace.note(f"停留 {args.hold}s 后关闭窗口（Ctrl+C 可提前退出）")
         time.sleep(args.hold)
     if failed:
         return 1
-    if pending:
+    if pending or manual:
         return 2
     return 0
 

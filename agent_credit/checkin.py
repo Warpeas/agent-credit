@@ -45,7 +45,9 @@ last_gate: Decision | None = None
 class CheckinResult:
     account_id: str
     name: str
-    status: str  # ok | skipped | pending | failed | login_expired
+    # ok | skipped | pending | failed | login_expired | manual
+    # manual = 需要人工处理（如小浣熊滑块验证），不是普通故障；汇总/退出码按待办处理。
+    status: str
     detail: str
     amount: int = 0
     # 结果产生时刻：汇总打印时能看出这一条是在第几秒落定的
@@ -174,6 +176,29 @@ def _parse_granted(out: str) -> int | None:
     return v or None
 
 
+def _marker_line(out: str, tag: str) -> str:
+    """取外部脚本输出里第一条带指定标记的行（用于 [unconfirmed] 等契约）。
+
+    只取这一行、截断到 300 字符：标记行的内容自带数值，直接进 detail/trace
+    就能看出「回执多少、明细多少」，不必再翻整份 stdout。
+    """
+    for line in (out or "").splitlines():
+        if tag in line:
+            return line.strip()[:300]
+    return ""
+
+
+def _external_already(out: str) -> bool:
+    """外部脚本是否报告「今日已签」（跨机器/重跑时抢输的那台会走到这里）。
+
+    WorkBuddy 的 JSON 是 "result": "ALREADY"；MiniMax 打的是 [already] 前缀。
+    两种都按已签到处理：正常入账 + 打标记，不再落 pending。
+    """
+    text = out or ""
+    return "[already]" in text or bool(
+        re.search(r'"result"\s*:\s*"ALREADY"', text, re.IGNORECASE))
+
+
 def checkin(
     only: str | None = None,
     data: dict[str, Any] | None = None,
@@ -294,8 +319,23 @@ def checkin(
         if command or mode == "external":
             ok, detail, out = _run_external(acc)
             if ok:
-                results.append(_grant_success(acc, data, on, detail,
-                                              override=_parse_granted(out)))
+                # 回执成功 ≠ 到账。外部脚本可用 [unconfirmed] 声明「服务端发放明细
+                # 里没有今日这笔」——这时不能照常记账，标成未确认到账等下一轮/次日
+                # 对账复核（MiniMax 2026-12-17/18 连签成功但余额不动的实况）。
+                unconfirmed = _marker_line(out, "[unconfirmed]")
+                if unconfirmed:
+                    results.append(CheckinResult(
+                        acc["id"], acc["name"], "pending",
+                        f"未确认到账：{unconfirmed}"))
+                    trace.note(f"{acc['name']} 未确认到账：{unconfirmed}", label=tag)
+                    continue
+                mismatch = _marker_line(out, "[amount_mismatch]")
+                if mismatch:
+                    detail = f"{detail}；{mismatch}"
+                results.append(_grant_success(
+                    acc, data, on, detail,
+                    override=_parse_granted(out),
+                    already=_external_already(out)))
                 continue
             if "未配置 command" in detail or "外部命令已跳过" in detail:
                 if mode != "ui":
@@ -342,7 +382,14 @@ def checkin(
                     "主人按 N/Esc 跳过今天的 UI 签到；外部直签未成功，本次未启动客户端、未点击"))
                 trace.note(f"{acc['name']} 跳过：主人按 N/Esc，UI 兜底也不走", label=tag)
                 continue
-            ok, detail = ui_claim(acc["id"])
+            ok, detail, claim_state = ui_claim(acc["id"])
+            if claim_state == "manual":
+                # 需要人工处理（例如小浣熊滑块验证）：脚本按红线停手，这不是故障。
+                # 单独记 manual，汇总/退出码按「待办」处理，别混进 failed 掩盖真问题。
+                results.append(CheckinResult(
+                    acc["id"], acc["name"], "manual", detail))
+                trace.note(f"{acc['name']} 需要人工处理：{detail}", label=tag)
+                continue
             if not ok and ("登录态失效" in detail or "login_expired" in detail):
                 # 401/403 是登录态问题，不是「今天没签上」。单独报 login_expired，
                 # 别混进 pending/failed，也不提示「手动签到 100」误导主人。
@@ -356,7 +403,8 @@ def checkin(
                 # 服务端活动期随时会调：Trae 的免费日额度 2026-09-30 就从 150 变 100，
                 # 按常额入账会连续多记。上报多少就记多少。
                 results.append(_grant_success(acc, data, on, detail,
-                                              override=_parse_granted(detail)))
+                                              override=_parse_granted(detail),
+                                              already=(claim_state == "already")))
                 continue
             if acc.get("failure_is_error"):
                 results.append(CheckinResult(
@@ -458,7 +506,7 @@ def _refresh_board(data: dict[str, Any], on: date) -> None:
 
 
 def _grant_success(acc: dict[str, Any], data: dict[str, Any], on: date, detail: str,
-                   override: int | None = None) -> CheckinResult:
+                   override: int | None = None, already: bool = False) -> CheckinResult:
     streak = ledger.mark_claimed(data, acc["id"], on)
     if override:
         # 服务端实发额（外部脚本 [granted] 上报）：一条 daily 记到底，
@@ -467,6 +515,10 @@ def _grant_success(acc: dict[str, Any], data: dict[str, Any], on: date, detail: 
         detail = f"{detail}（实发 {override}）"
     else:
         daily, bonus = _grant_amounts(acc, streak)
+    if already:
+        # 另一台机器/上一次已经签过：这里只补台账与连签，不再点击领取。
+        # 金额仍按服务端实发或 catalog 常额记一条，随后对账会用服务端真值校正。
+        detail = f"{detail}；服务端已是今日已签（already），按已签到入账"
     if daily:
         ledger.grant(data, acc["id"], daily, "daily", on)
     if bonus:

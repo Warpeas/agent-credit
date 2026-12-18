@@ -5,6 +5,8 @@
 # 新机制（2026-12-11 实测）：客户端出现「领取积分」按钮（今日积分待领取，
 #   24:00 前领取、领取后可用 7 天）；点击后会弹出滑块安全验证。
 #   本脚本只负责「点一下领取」，把滑块交还人工，绝不模拟/绕过验证（SAFETY 红线）。
+#   2026-12-18 起出滑块时返回 status=manual（需要人工处理），不再混进 pending/failed：
+#   汇总里单列 manual，提示语直接写清「拖完滑块后 record 入账」。
 #
 # 安全（2026-12-11 拆雷）：本脚本一律不 Stop-Process / taskkill / Start-Process
 #   客户端。旧版有 Restart-WithA11y（强杀同名进程再带 --force-renderer-accessibility
@@ -181,7 +183,7 @@ function Test-AlreadyClaimed {
 
 # 3) 滑块安全验证：一旦出现，立即停止并交还人工，绝不模拟/绕过
 if ($body -match "请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证") {
-    Save-Result "pending" ("已点击「领取积分」，客户端弹出滑块安全验证，需人工拖动完成；本脚本不模拟/不绕过验证。请在客户端完成滑块后用 credit.py record 入账 [granted] $ExpectedAmount")
+    Save-Result "manual" ("需要人工处理：客户端弹出滑块安全验证，请在客户端里拖动滑块完成领取（本脚本不模拟/不绕过验证）。完成后再执行 credit.py record xiaohuanxiong claimed $ExpectedAmount 入账")
 }
 
 # 4) 已领取 → 成功
@@ -206,7 +208,7 @@ if ($claimBtn) {
         $names = $state.names
         $body = $state.body
         if ($body -match "请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证") {
-            Save-Result "pending" ("已点击「领取积分」，客户端弹出滑块安全验证，需人工拖动完成；本脚本不模拟/不绕过验证。请在客户端完成滑块后用 credit.py record 入账 [granted] $ExpectedAmount")
+            Save-Result "manual" ("需要人工处理：客户端弹出滑块安全验证，请在客户端里拖动滑块完成领取（本脚本不模拟/不绕过验证）。完成后再执行 credit.py record xiaohuanxiong claimed $ExpectedAmount 入账")
         }
         if (Test-AlreadyClaimed) {
             $entry = [regex]::Match($body, $entryPattern)

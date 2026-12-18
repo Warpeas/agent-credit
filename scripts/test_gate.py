@@ -145,7 +145,7 @@ check("N：MiniMax UI 兜底也拦住", minimax.status, "pending")
 check("N：last_gate 保留", checkin.last_gate.action, "skip_ui")
 
 checkin.run_gate = lambda *a, **k: gate.Decision("start", "key", 15)
-checkin.ui_claim = lambda account_id: (True, f"{account_id} 模拟 [granted] 100")
+checkin.ui_claim = lambda account_id: (True, f"{account_id} 模拟 [granted] 100", "ok")
 results, _ = checkin.checkin()
 ui_results = [r for r in results if r.account_id in due_ui_ids]
 # monkeycode_credit 在 b9dfcd9 后 claim_mode=external，测试环境 SKIP_EXTERNAL

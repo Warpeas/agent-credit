@@ -57,7 +57,10 @@ WARMUP_TIMEOUT_SEC = 180
 TZ = "Asia/Shanghai"
 STATUS_PATH = "/minimax-cloud/api/v1/signin/status?timezone_id=" + TZ
 CLAIM_PATH = "/minimax-cloud/api/v1/signin/claim"
+DETAILS_PATH = "/minimax-cloud/api/v1/credit/details"
 TIMEOUT = 30
+# 回执与发放明细的核对结果落盘（覆盖式，只留最近一次）
+CHECK_LOG = Path(__file__).resolve().parents[2] / "logs" / "minimax_claim_check.json"
 
 # 数据模型（本机 app.asar 逆向，见 research/answers/minimax.md）：
 #   SigninDayStatus 1=Upcoming 2=Claimable 3=Claimed 4=Disabled
@@ -307,6 +310,93 @@ def today_granted() -> int | None:
     return int(today.get("points") or 0)
 
 
+def _day_cn(ms) -> str:
+    """毫秒时间戳 → 北京时间 YYYY-MM-DD（不依赖本机时区）。"""
+    try:
+        return time.strftime("%Y-%m-%d", time.gmtime(int(ms) / 1000 + 8 * 3600))
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+def _today_and_latest_grants() -> tuple[list[dict] | None, str]:
+    """拉服务端发放明细，返回 (今日未过期发放条目, 最近一笔发放日)。
+
+    查询失败返回 (None, "")，调用方要区分「查不到」和「确实没有今日条目」。
+    """
+    code, body = call(
+        f"{DETAILS_PATH}?page_number=1&page_size=100&include_expired=true")
+    if code != 200:
+        return None, ""
+    try:
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return None, ""
+    data = payload.get("data") or payload
+    details = data.get("details") if isinstance(data, dict) else None
+    if not isinstance(details, list):
+        return None, ""
+    today = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600))
+    today_grants: list[dict] = []
+    latest = ""
+    for d in details:
+        if not isinstance(d, dict):
+            continue
+        granted_at = _day_cn(d.get("granted_at_ms"))
+        if granted_at > latest:
+            latest = granted_at
+        if granted_at != today:
+            continue
+        today_grants.append({
+            "granted": int(d.get("granted_amount") or 0),
+            "remain": int(d.get("remaining_amount") or 0),
+            "expires": _day_cn(d.get("expire_at_ms")),
+        })
+    return today_grants, latest
+
+
+def verify_claim(receipt: int) -> tuple[str, dict]:
+    """回执成功后用服务端发放明细复核，返回 (verdict, info)。
+
+    - verified：今日明细金额与回执一致
+    - mismatch：今日有明细但金额与回执不一致（记录，不拦入账，以明细为准）
+    - missing：明细里没有今天的发放条目 —— 回执报成功但没体现，不能当成功入账
+    - unknown：明细查询失败，无法核对（按回执入账并留痕）
+
+    2026-12-17/18 实况：claim 回执成功、连签推进，但 /credit/details 从 12-16 起
+    再没新增，余额连续三天停在 13734。这种「回执成功 ≠ 到账」必须让上层看得见。
+    """
+    grants: list[dict] | None = None
+    latest = ""
+    # 明细可能有几秒延迟：最多看 3 次（含首次），别把正常延迟误判成未到账。
+    for attempt in range(3):
+        grants, latest = _today_and_latest_grants()
+        if grants:
+            break
+        if attempt < 2:
+            time.sleep(4)
+    if grants is None:
+        return "unknown", {"receipt": receipt, "latest": latest, "reason": "明细查询失败"}
+    detail_amount = sum(g["granted"] for g in grants)
+    info = {"receipt": receipt, "detail_amount": detail_amount,
+            "today_count": len(grants), "latest": latest, "grants": grants}
+    if not grants:
+        return "missing", info
+    if receipt and detail_amount != receipt:
+        return "mismatch", info
+    return "verified", info
+
+
+def _record_check(verdict: str, info: dict) -> None:
+    """核对结果落盘，便于事后追「哪天开始回执和明细对不上」。"""
+    obj = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "verdict": verdict, **info}
+    try:
+        CHECK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        CHECK_LOG.write_text(json.dumps(obj, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+    except OSError:
+        pass
+
+
 def cmd_auto() -> int:
     if not warm_token():
         print("[pending] token 已失效，且客户端续期未成功；请手动开一次客户端，或走 UI 路线")
@@ -357,12 +447,40 @@ def cmd_auto() -> int:
         if br and br.get("status_code") not in (0, None):
             print(f"[pending] 领取被拒: {br.get('status_msg')}")
             return 2
+        # 回执金额：优先取 claim 回执面板里 today 那一格的 points
+        receipt = 0
+        try:
+            panel = b2j.get("data") or {}
+            panel = panel.get("panel") or panel
+            day = next((d for d in (panel.get("days") or []) if d.get("is_today")), None)
+            if day:
+                receipt = int(day.get("points") or 0)
+        except (TypeError, ValueError, AttributeError):
+            receipt = 0
+        if not receipt:
+            receipt = int(today_granted() or 0)
+        if receipt:
+            print(f"[receipt] claimed={receipt}")
+        # 回执成功 ≠ 到账：再用发放明细复核一次。明细没有今日条目时打 [unconfirmed]，
+        # checkin.py 读到就标「未确认到账」，不按成功入账。
+        verdict, info = verify_claim(receipt)
+        _record_check(verdict, info)
+        if verdict == "missing":
+            latest = info.get("latest") or "无"
+            print("[unconfirmed] 回执成功但服务端发放明细未出现今日条目"
+                  f"（回执 +{receipt or '?'}，最近一笔发放日 {latest}）；"
+                  "不按成功入账，等下一轮/次日对账复核")
+            return 0
+        if verdict == "mismatch":
+            print(f"[amount_mismatch] receipt={receipt} detail={info['detail_amount']}")
+        if verdict in ("verified", "mismatch") and info.get("detail_amount"):
+            # 服务端明细是硬证据，按它的金额入账
+            print(f"[granted] {info['detail_amount']}")
+        elif receipt:
+            print(f"[granted] {receipt}")
+        if verdict == "unknown":
+            print("[warn] 发放明细查询失败，按回执金额入账（未核对到账）")
         print("[ok] 签到成功")
-        # 实发额由服务端说了算：checkin.py 读到 [granted] 就按它入账，
-        # 忽略 catalog 的 daily_amount（活动期倍数会对不上）。
-        got = today_granted()
-        if got:
-            print(f"[granted] {got}")
         return 0
     print("[pending] 领取未成功，需人工确认")
     return 2

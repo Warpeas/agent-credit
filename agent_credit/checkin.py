@@ -383,6 +383,16 @@ def checkin(
                 trace.note(f"{acc['name']} 跳过：主人按 N/Esc，UI 兜底也不走", label=tag)
                 continue
             ok, detail, claim_state = ui_claim(acc["id"])
+            if claim_state == "skip":
+                # 2026-12-19：AutoClaw 1.20.0 起客户端已无「每日签到」入口（活动页只有
+                # 近期活动/使用灵感，积分详情只有「每日签到奖励」明细、没有按钮）。
+                # 脚本按图判 skip。这既不是待办也不是故障：不落 pending、不进
+                # _ui_retry 队列（它只重试 pending/deferred，见 scripts\_ui_retry.ps1），
+                # 看板显示「已下线」；到账仍由积分详情明细采集对账。
+                results.append(CheckinResult(
+                    acc["id"], acc["name"], "skipped", f"签到入口已下线：{detail}"))
+                trace.note(f"{acc['name']} 签到入口已下线：{detail}", label=tag)
+                continue
             if claim_state == "manual":
                 # 需要人工处理（例如小浣熊滑块验证）：脚本按红线停手，这不是故障。
                 # 单独记 manual，汇总/退出码按「待办」处理，别混进 failed 掩盖真问题。

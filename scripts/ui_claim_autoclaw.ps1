@@ -1086,6 +1086,14 @@ if (-not $anchor) {
         if (@($lines | Where-Object { $_.text -and $_.text.Contains("Gateway") }).Count -gt 0) {
             $why += "客户端 Gateway 未连接（还在等健康检查）；"
         }
+        # 2026-12-19：AutoClaw 1.20.0 起客户端已经没有「每日签到」入口了——实测活动页
+        # 只有「近期活动」活动卡与「使用灵感」case 卡（各 +200），整页无签到卡；积分详情
+        # 页也只有「每日签到奖励」明细条目、没有签到按钮。活动页锚点已命中却整帧无
+        # 「每日签到」时如实报 skip：这不是待办，别每天挂 pending 让 _ui_retry 每小时
+        # 弹客户端（它只重试 pending/deferred）。到账核对改走积分详情明细采集。
+        if (($peek -match "近期活动|使用灵感|我的积分") -and ($peek -notmatch "每日签到")) {
+            Out-Json "skip" ("1.20.0 已移除签到入口（实测 2026-12-19）：活动页只有近期活动/使用灵感，无每日签到卡；当前页面: " + $peek)
+        }
         Out-Json "pending" ("未进入活动页（导航 " + $navTries + " 次、滚动 " + $scrolls + " 次；" + $why +
             "当前页面: " + $peek + "）")
     }

@@ -816,6 +816,15 @@ $script:PanelRowExclusion = '退出登录|退出登陆|立即登录|登录|token
 # 完整识别过「立即领取」，也识别成过「立即」）。匹配放宽到「立即」，但排除「登录」，
 # 否则未登录态的「立即登录」会被当成领取按钮点下去。
 $script:ClaimBtnRe = '立即领取|立即领|立即'
+# 2026-12-19：广告/付费推广卡上同样有「立即」「领取」字样（冷启动弹的
+# 「新用户专享 0.01 解锁 1000 积分」是「立即解锁 0.01 元」），旧规则只排除
+# 「登录」，点下去会打开付费/订阅页。宁可 pending 也不误点：统一挡掉这些词。
+$script:ClaimBtnBlock = '登录|解锁|订阅|续订|续费|开通|购买|支付|抢购|升级|充值|优惠|折扣'
+function Test-ClaimText([string]$text) {
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    if ($text -match $script:ClaimBtnBlock) { return $false }
+    return ($text -match $script:ClaimBtnRe)
+}
 
 function Find-UserBar($lines) {
     $cands = @()
@@ -868,7 +877,7 @@ if($Verify){
         foreach($l in $cap){
             if($l.text -match '今日已签到|已签到|今日已领|已领取|连续签到|签到成功'){ $verdict="claimed"; $hit=$l.text }
             if(-not $giftRow -and $l.x -lt ($winW*0.35) -and $l.text -match '每日积分礼'){ $giftRow=$l }
-            if(-not $unclaimed -and $l.x -lt ($winW*0.35) -and $l.text -match $ClaimBtnRe -and $l.text -notmatch '登录'){ $unclaimed=$l }
+            if(-not $unclaimed -and $l.x -lt ($winW*0.35) -and (Test-ClaimText $l.text)){ $unclaimed=$l }
         }
         if($verdict -ne "unknown"){ break }
     }
@@ -1010,7 +1019,7 @@ if(Test-PanelOpen $lines){
         Log ("panel"+$pi+": "+$dump.Substring(0,[Math]::Min(500,$dump.Length)))
         foreach($l in $cap){
             if(-not $alreadyHit -and $l.text -match '今日已领|已领取|已签到'){ $alreadyHit=$l }
-            if(-not $claimBtn -and $l.x -lt ($winW*0.35) -and $l.text -match $ClaimBtnRe -and $l.text -notmatch '登录'){ $claimBtn=$l }
+            if(-not $claimBtn -and $l.x -lt ($winW*0.35) -and (Test-ClaimText $l.text)){ $claimBtn=$l }
         }
         if($claimBtn -or $alreadyHit){ break }
     }
@@ -1047,7 +1056,7 @@ if(-not $claimBtn -and -not $alreadyHit){
             Log ("gift"+$gi+": "+$gdump.Substring(0,[Math]::Min(500,$gdump.Length)))
             foreach($l in $gcap){
                 if(-not $gDone -and $l.text -match '今日已领|已领取|本期已完成|已签到'){ $gDone=$l }
-                if(-not $gBtn -and $l.text -match $ClaimBtnRe -and $l.text -notmatch '登录'){ $gBtn=$l }
+                if(-not $gBtn -and (Test-ClaimText $l.text)){ $gBtn=$l }
             }
             if($gDone -or $gBtn){ break }
         }
@@ -1094,7 +1103,7 @@ if($claimBtn){
             $btnStill=$false; $rowStill=$false
             foreach($l in $fcap){
                 if($l.x -lt ($winW*0.35)){
-                    if($l.text -match $ClaimBtnRe -and $l.text -notmatch '登录'){ $btnStill=$true }
+                    if(Test-ClaimText $l.text){ $btnStill=$true }
                     if($l.text -match '每日积分礼'){ $rowStill=$true }
                 }
             }
@@ -1122,7 +1131,7 @@ if($anchor){
         $fi++
         $cap = Get-OcrLines ($frameDir+"\lobsterai_frame"+$fi+".png")
         foreach($l in $cap){ if(-not $foundAlready -and $l.text -match '今日已领|已领取|本期已完成'){ $foundAlready=$l } }
-        if(-not $foundBtn){ foreach($l in $cap){ if($l.text -match '立即领取|领取|签到'){ $foundBtn=$l } } }
+        if(-not $foundBtn){ foreach($l in $cap){ if($l.text -match '立即领取|领取|签到' -and $l.text -notmatch $script:ClaimBtnBlock){ $foundBtn=$l } } }
         if($foundAlready){ break }
     }
     if($foundAlready){ Log ("already: "+$foundAlready.text); Close-LaunchedApp; if($OutFile){ [System.IO.File]::WriteAllText($OutFile,'{"status":"already","detail":"'+$foundAlready.text+'"}',(New-Object System.Text.UTF8Encoding($false))) } exit 0 }

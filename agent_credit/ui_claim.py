@@ -676,10 +676,44 @@ def _claim_qodercn() -> tuple[bool, str]:
     return ok, detail
 
 
-def _claim_lobsterai() -> tuple[bool, str]:
+def _lobsterai_already_today() -> tuple[bool, str]:
+    """服务端发放明细里是否已有今天的每日登录奖励（只读，不解密、不点界面）。
+
+    2026-12-19：屏外抓帧连续空白时 ps1 会报 `no claim path worked`，但服务端
+    其实早已到账（当天 +100、台账也对）。此时继续回落 pending 只会制造待办，
+    以服务端逐条发放记录为准判 already。
+    """
+    from . import lobsterai_credits
+
+    try:
+        data = lobsterai_credits.fetch()
+    except Exception as exc:  # noqa: BLE001 - 查询失败只是「判不了」
+        return False, f"服务端明细查询失败：{exc}"
+    hits = lobsterai_credits.today_campaign(data)
+    if not hits:
+        return False, "服务端明细里没有今日每日登录奖励记录"
+    amount = sum(float(r.get("credits") or 0) for r in hits)
+    return True, (f"服务端明细 {lobsterai_credits.local_today().isoformat()} 已到账"
+                  f"每日登录奖励 +{amount:g}（{hits[0].get('earnedAt')}）")
+
+
+def _claim_lobsterai() -> tuple[bool, str, str]:
     """LobsterAI route: elevate, wait for the AI engine to finish booting, then
-    click the top-right daily-points card and the follow-up claim button."""
-    return _run_elevated_ps1(SCRIPT_LOBSTERAI_OCR, LOG_DIR / "lobsterai_claim.json")
+    click the top-right daily-points card and the follow-up claim button.
+
+    返回 (ok, detail, state)。脚本失败时先查服务端明细：今天这笔已到账就按
+    already 入账（不再回落 pending），否则保持脚本原始状态。
+    """
+    result_path = LOG_DIR / "lobsterai_claim.json"
+    ok, detail = _run_elevated_ps1(SCRIPT_LOBSTERAI_OCR, result_path)
+    if ok:
+        return True, detail, _claim_state(result_path, ok)
+    already, evidence = _lobsterai_already_today()
+    if already:
+        trace.note(f"LobsterAI：客户端脚本未复核成功（{detail}），但{evidence}，按已到账处理")
+        return True, f"服务端明细确认今日已到账（{evidence}）；客户端脚本未复核成功：{detail}", "already"
+    trace.note(f"LobsterAI：客户端脚本未复核成功（{detail}），{evidence}")
+    return False, detail, _claim_state(result_path, ok)
 
 
 def _claim_xiaohuanxiong() -> tuple[bool, str]:
@@ -791,8 +825,7 @@ def claim(account_id: str) -> tuple[bool, str, str]:
         ok, detail = _claim_minimax()
         return ok, detail, _claim_state(LOG_DIR / "minimax_claim.json", ok)
     if account_id == "lobsterai":
-        ok, detail = _claim_lobsterai()
-        return ok, detail, _claim_state(LOG_DIR / "lobsterai_claim.json", ok)
+        return _claim_lobsterai()
     if account_id == "trae":
         return _claim_trae()
     if account_id == "qodercn":

@@ -340,15 +340,19 @@ def ledger_payload(data: dict[str, Any]) -> dict[str, Any]:
     return {"detail": details}
 
 
-def line_payload(data: dict[str, Any]) -> dict[str, Any]:
-    records = data.get("records") or []
-    today = local_today().isoformat()
-    claimed_today = any(
-        isinstance(r, dict)
+def today_campaign(data: dict[str, Any], on: date | None = None) -> list[dict[str, Any]]:
+    """服务端明细里「今天」的每日登录奖励（campaign）记录。"""
+    target = (on or local_today()).isoformat()
+    return [
+        r for r in (data.get("records") or [])
+        if isinstance(r, dict)
         and r.get("type") == "campaign"
-        and _date_part(r.get("earnedAt")) == today
-        for r in records
-    )
+        and _date_part(r.get("earnedAt")) == target
+    ]
+
+
+def line_payload(data: dict[str, Any]) -> dict[str, Any]:
+    claimed_today = bool(today_campaign(data))
     try:
         balance = round(float(data.get("totalRemaining") or 0))
     except (TypeError, ValueError):

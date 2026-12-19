@@ -95,6 +95,10 @@ public static class Cap32 {
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  // 2026-12-19：收尾还原 rect 前先判最大化——对最大化窗口 SetWindowPos 只改还原位、
+  // 不改当前尺寸，断言会读回最大化后的高度（1008 → 1050 的 42px 差就是这么来的），
+  // 屏外停放后按原 rect 挪回点击位同样挪不动。
+  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
   [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
@@ -155,12 +159,24 @@ function Restore-OriginalRect {
     try {
         $r = $script:OriginalRect
         # 位置和尺寸都还原；只回位置会让被改过尺寸的窗口永久变形。
-        [Cap32]::SetWindowPos($hwnd, [IntPtr]::Zero, $r.Left, $r.Top,
-            ($r.Right - $r.Left), ($r.Bottom - $r.Top), 0x0014) | Out-Null
-        $chk = New-Object Cap32+RECT
-        [Cap32]::GetWindowRect($hwnd, [ref]$chk) | Out-Null
-        # A3 断言：关闭前 rect == 启动 rect
-        Log ("restore-rect: now " + $chk.Left + "," + $chk.Top + " " + ($chk.Right-$chk.Left) + "x" + ($chk.Bottom-$chk.Top) + " (expect " + $r.Left + "," + $r.Top + " " + ($r.Right-$r.Left) + "x" + ($r.Bottom-$r.Top) + ")")
+        # 2026-12-19：客户端冷启动后会自己最大化（1920x1051），此时 SetWindowPos
+        # 改不动当前尺寸，断言读回 1051、与启动 rect 差一截。处理：启动时就是最大化的
+        # 保持最大化；否则先 SW_RESTORE 再按原 rect 摆。
+        if ($script:OriginalMaximized) {
+            [void][Cap32]::ShowWindow($hwnd, 3)   # SW_MAXIMIZE
+            Log "restore-rect: window was maximized at launch, keep maximized"
+        } else {
+            if ([Cap32]::IsZoomed($hwnd)) {
+                [void][Cap32]::ShowWindow($hwnd, 9)   # SW_RESTORE：先退出最大化才能改尺寸
+                Start-Sleep -Milliseconds 150
+            }
+            [Cap32]::SetWindowPos($hwnd, [IntPtr]::Zero, $r.Left, $r.Top,
+                ($r.Right - $r.Left), ($r.Bottom - $r.Top), 0x0014) | Out-Null
+            $chk = New-Object Cap32+RECT
+            [Cap32]::GetWindowRect($hwnd, [ref]$chk) | Out-Null
+            # A3 断言：关闭前 rect == 启动 rect
+            Log ("restore-rect: now " + $chk.Left + "," + $chk.Top + " " + ($chk.Right-$chk.Left) + "x" + ($chk.Bottom-$chk.Top) + " (expect " + $r.Left + "," + $r.Top + " " + ($r.Right-$r.Left) + "x" + ($r.Bottom-$r.Top) + ")")
+        }
         if ($script:WasMinimized) {
             [void][Cap32]::ShowWindow($hwnd, 6)   # SW_MINIMIZE：原来最小化就还它最小化
             Log "restore-rect: minimized (was iconic)"
@@ -450,6 +466,7 @@ $winY = $rect.Top
 # 原 rect 存入 $script:OriginalRect，Out-Json 收尾前恢复（M4）；
 # $winX/$winY 保持原位语义，供移回点击用。
 $script:OriginalRect = $null
+$script:OriginalMaximized = $false
 if ($Offscreen) {
     # R1 双保险：上次异常退出可能把屏外位置持久化——启动时先拨回屏内再存原 rect
     if (-not (Test-RectOnAnyScreen $rect)) {
@@ -463,6 +480,7 @@ if ($Offscreen) {
         $winY = $rect.Top
         Log ("step: 检测到残留屏外位置，已拨回屏内 " + $winX + "," + $winY)
     }
+    $script:OriginalMaximized = [Cap32]::IsZoomed($hwnd)
     $script:OriginalRect = $rect
     Move-OffscreenNow
     Log ("step: 窗口已停到屏外（原 rect " + $winX + "," + $winY + " " + $winW + "x" + $winH + "）")

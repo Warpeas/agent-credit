@@ -10,9 +10,18 @@ popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不
   3. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
      → 关掉自己拉起的实例（只杀自己的 PID 树，绝不碰主人在用的实例）
   4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
-输出 logs/ac2_autocheckin_last.json；退出码：0 已领/已在跑/计划停用；2 不确定；
+输出 logs/ac2_autocheckin_last.json；退出码：0 已领/已在跑/已启动；2 不确定；
 3 让位；1 未安装/启动失败（detail 里写明已尝试的路径）。
 停用由 checkin-plan.yaml 决定（autoclaw 一条覆盖 1.0 与 2.0），每次运行现读。
+
+2026-12-19 判据修订（本机实测）：这版 2.6.x 客户端**不再把签到状态写进本地
+localStorage**——%APPDATA%\\AutoClaw-official 全目录（含 Partitions 分区 leveldb
+的 .log/.ldb、UTF-8 与 UTF-16LE 两种编码）扫不到 autoPopupDate / zwork.checkin /
+checkin.records，只有 log_sdk_v2.db 里一个 AB 配置键 checkin_card_hold。
+旧判据在本机会恒为「未落盘」，于是常驻实例被误报 already_running_unclaimed、
+冷启动后被误报 uncertain。现在：本地标记仍然扫（对旧版本/其他机器有效），
+扫不到时如实报 already_running_unverified / launched，不再假装能本地判定；
+是否真正到账由链路末尾的 autoclaw 积分明细采集（服务端镜像逐条明细）复核。
 
 2026-12-19：以前这里是「瞬时 idle<8s 就 deferred_busy」。整条链每天只在末尾
 调一次，而那之前刚跑完 UI 签到——它的真实点击/按键（mouse_event / keybd_event）
@@ -148,6 +157,29 @@ def client_exe() -> tuple[Path | None, list[Path]]:
     return None, cands
 
 
+MARKER_KEYS = (b"autoPopupDate", b"zwork.checkin.records", b"zwork.checkin")
+
+
+def marker_keys_known() -> bool:
+    """本地 leveldb 里是否还留有签到键（旧版本/其他机器）。
+
+    2.6.x 实测一个都没有：没有键就说明本地标记不可能出现，冷启动后不必空等
+    90s 轮询，只留 20s 让领取动画走完。
+    """
+    for ldb in ldb_dirs():
+        for p in ldb.iterdir():
+            if not p.is_file() or p.suffix not in (".log", ".ldb"):
+                continue
+            try:
+                data = p.read_bytes()
+            except OSError:
+                continue
+            for key in MARKER_KEYS:
+                if key in data or key.decode().encode("utf-16-le") in data:
+                    return True
+    return False
+
+
 def ldb_dirs() -> list[Path]:
     """AutoClaw2 账号分区 leveldb；目录不存在时返回空列表（不抛异常）。"""
     roaming = _user_dir("APPDATA")
@@ -164,12 +196,16 @@ def ldb_dirs() -> list[Path]:
 
 
 def popup_date_today() -> bool:
-    """在 zwork-account 分区 leveldb 里找当日签到记录。
+    """在 zwork-account 分区 leveldb 里找当日签到记录（只对旧版本有效）。
 
     编码实测（2026-12-01）：新写入在 .log（WAL，不压缩）里是明文，可搜
     autoPopupDate 字面量；但 .ldb 块经 Snappy 压缩，字面量会被拆散——改用
     「zwork.checkin.records 键命中 → 后窗内找日期」兜底（probe 实证可行）。
-    两种编码（UTF-8 / UTF-16LE）都扫。"""
+    两种编码（UTF-8 / UTF-16LE）都扫。
+
+    2026-12-19：2.6.x 客户端已不再写这些键（整目录 ASCII+UTF-16LE 扫描为 0），
+    本函数返回 False 只代表「本地没有标记」，不再等于「今天没领」。调用方
+    必须按 launched/already_running_unverified 如实上报，到账以积分明细采集为准。"""
     pats = [
         ("autoPopupDate".encode("utf-8"), "utf-8", 220),
         ("autoPopupDate".encode("utf-16-le"), "utf-16-le", 220),
@@ -238,9 +274,12 @@ def main() -> int:
         # 只读查 leveldb 当日 autoPopupDate：已领就确认；未领则报 needs_attention
         # 让日志/看板看得见，绝不擅自杀主人开着的实例去重启领取。
         already = popup_date_today()
-        result["status"] = "already_running" if already else "already_running_unclaimed"
-        result["detail"] = "" if already else "进程在跑但今日 autoPopupDate 未落盘（跨夜常开或未触发自动领取）"
-        log("AutoClaw2 already running; today's autoPopupDate=" + ("seen" if already else "NOT seen"))
+        result["status"] = "already_running" if already else "already_running_unverified"
+        result["detail"] = "" if already else (
+            "进程在跑；本地没有今日签到标记（2.6.x 已不再落盘 autoPopupDate/"
+            "zwork.checkin.records）。不重启主人实例，是否到账由链路末尾的"
+            "AutoClaw 积分明细采集核对")
+        log("AutoClaw2 already running; today's local marker=" + ("seen" if already else "absent"))
         _write(result)
         return 0
     # 2026-12-09：旧阈值 60s 太保守——主人凌晨常在用电脑（idle=0~13s），
@@ -284,8 +323,11 @@ def main() -> int:
     my_pid = int(proc.pid)
     t0 = time.time()
     claimed = False
-    while time.time() - t0 < POLL_TIMEOUT_S:
-        time.sleep(POLL_STEP_S)
+    # 2.6.x 不再写本地标记：本地连签到键都没有时不必空等 90s，只留 20s 让领取
+    # 动画走完；有键（旧版本/其他机器）才按原预算轮询 autoPopupDate。
+    budget = POLL_TIMEOUT_S if marker_keys_known() else 20
+    while time.time() - t0 < budget:
+        time.sleep(min(POLL_STEP_S, max(0.0, budget - (time.time() - t0))))
         if not proc_running(PROC):
             log("process vanished before claim settled")
             break
@@ -299,11 +341,14 @@ def main() -> int:
         result["status"] = "claimed"
         result["detail"] = f"settle seen in {int(time.time() - t0)}s"
     else:
-        result["status"] = "uncertain"
-        result["detail"] = f"no autoPopupDate=={today()} within {POLL_TIMEOUT_S}s"
-        log("claim not confirmed this round")
+        # 没有本地标记 ≠ 没领到：2.6.x 已不再落盘，这里如实报「已启动、待复核」，
+        # 不谎报 uncertain，也不让链路把这种情况当故障。
+        result["status"] = "launched"
+        result["detail"] = (f"已启动并等待 {int(time.time() - t0)}s 后关闭；本版客户端不落"
+                            f"本地签到标记，到账以链路末尾 AutoClaw 积分明细采集为准")
+        log("launched; local marker absent (2.6.x), verification deferred to credits capture")
     _write(result)
-    return 0 if claimed else 2
+    return 0
 
 
 def _write(result: dict) -> None:

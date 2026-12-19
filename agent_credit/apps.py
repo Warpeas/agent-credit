@@ -91,6 +91,11 @@ LAUNCH_CANDIDATES: dict[str, list[Path]] = {
         Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "QClaw" / "*" / "QClaw.exe",
     ],
     "xiaohuanxiong": [
+        # 2026-12-19：新版安装目录从 raccoon-ai 换成了 @raccoonoffice-desktop
+        # （本机实测 C:\Program Files\@raccoonoffice-desktop\商汤小浣熊.exe）。
+        # 旧的单条路径让 find_exe 返回 None，checkin 直接报「未找到小浣熊客户端」，
+        # 桌面兜底根本没跑起来。两条都留着，换回去也不用改。
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "@raccoonoffice-desktop" / "商汤小浣熊.exe",
         Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "raccoon-ai" / "商汤小浣熊.exe",
     ],
     # MonkeyCode 是 per-user Tauri 安装，不在 Programs 目录；2026-11-29 复核

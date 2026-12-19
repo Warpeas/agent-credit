@@ -195,7 +195,14 @@ function Restore-Foreground {
     try {
         if ($script:SavedForeground -ne [IntPtr]::Zero) {
             # 用户已经切走并在操作时不要再抢回来（二次打断比不还原更烦）。
-            if ([Cap32]::IdleMs() -lt 8000) {
+            # 2026-12-19：只在前台**已经不是本客户端**时才看 idle。原来直接看
+            # idle<8s 就跳过，可我们自己的 mouse_event 点击/Alt 解前台锁都会把
+            # idle 刷成 0~2s，于是每轮点完都误判「用户正在操作」，客户端一直顶在
+            # 前台（12-19 凌晨日志里成排的假让位就是这么来的）。前台还是我们刚
+            # 激活的窗口，说明没人接管，必须还回去；$hwnd 还没取到时退回原判断。
+            $cur = [Cap32]::GetForegroundWindow()
+            $unknown = ($null -eq $hwnd -or $hwnd -eq [IntPtr]::Zero)
+            if (($unknown -or $cur -ne $hwnd) -and [Cap32]::IdleMs() -lt 8000) {
                 [void](Log "restore-foreground: 用户正在操作，跳过抢回前台")
                 return
             }

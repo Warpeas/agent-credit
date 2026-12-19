@@ -132,7 +132,13 @@ function Restore-Foreground {
     try{
         if($script:SavedForeground -ne [IntPtr]::Zero){
             # 用户已经切走并在操作时不要再抢回来。
-            if ([L32]::IdleMs() -lt 8000) { [void](Log "restore-foreground: 用户正在操作，跳过抢回前台"); return }
+            # 2026-12-19：前台还是我们刚激活的客户端时不要看 idle——自己的
+            # mouse_event 点击/Alt 会把 idle 刷成 0~2s，那样每轮都误判「用户
+            # 正在操作」，窗口就留在前台了（与 AutoClaw 同一处误判）。$hwnd
+            # 还没取到时（早退/异常分支）退回原来的 idle 判断。
+            $cur = [L32]::GetForegroundWindow()
+            $unknown = ($null -eq $hwnd -or $hwnd -eq [IntPtr]::Zero)
+            if (($unknown -or $cur -ne $hwnd) -and [L32]::IdleMs() -lt 8000) { [void](Log "restore-foreground: 用户正在操作，跳过抢回前台"); return }
             [void][L32]::SetForegroundWindow($script:SavedForeground)
         }
     }catch{}

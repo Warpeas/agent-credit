@@ -11,6 +11,7 @@ from typing import Any
 
 from . import interaction
 from . import ledger
+from . import plan as plan_mod
 from . import trace
 from . import board
 from .catalog import accounts, find_account, threshold_ratio
@@ -78,6 +79,12 @@ def _missing_requires(acc: dict[str, Any]) -> str:
 
 
 def _should_claim(acc: dict[str, Any], data: dict[str, Any], on: date) -> tuple[bool, str]:
+    # 签到计划（checkin-plan.yaml）优先：今日停用 / 时间窗外连客户端都不起，
+    # 也不看台账与策略。返回的串自带「今日停用」/「不在时间窗」前缀，直接进
+    # 汇总与看板（status=skipped，不是 pending/failed，不进 UI 重试队列）。
+    plan_reason = plan_mod.blocked_reason(acc["id"], on)
+    if plan_reason:
+        return False, plan_reason
     policy = acc.get("claim_policy")
     if policy in ("never_auto", "monthly") or acc.get("claim_mode") == "never":
         return False, "不自动领取"
@@ -213,6 +220,15 @@ def checkin(
     on = on or ledger.today()
     data = data or ledger.load()
     targets = [find_account(only)] if only else accounts()
+    # 计划只改本轮副本，不动 catalog 缓存：timeout/retry 覆盖 + 执行顺序。
+    targets = [dict(acc) for acc in targets]
+    for acc in targets:
+        ov = plan_mod.overrides(acc["id"])
+        if "timeout" in ov:
+            acc["command_timeout"] = ov["timeout"]
+        if "retry" in ov:
+            acc["_retry"] = ov["retry"]
+    targets.sort(key=plan_mod.sort_key)
     results: list[CheckinResult] = []
     trace.init()
     trace.note(f"开始签到 {on.isoformat()}，共 {len(targets)} 个账户")
@@ -317,7 +333,14 @@ def checkin(
         trace.note(f"{acc['name']} 开始（{reason}，mode={mode}）", label=tag)
         command = (acc.get("command") or "").strip()
         if command or mode == "external":
-            ok, detail, out = _run_external(acc)
+            # 计划里的 retry 只覆盖外部命令（UI 路线自带等待/让位，重跑代价太大）。
+            attempts = 1 + int(acc.get("_retry") or 0)
+            for attempt in range(1, attempts + 1):
+                ok, detail, out = _run_external(acc)
+                if ok or attempt >= attempts:
+                    break
+                trace.note(f"{acc['name']} 外部命令失败，按计划重试 "
+                           f"{attempt}/{attempts - 1}：{detail}", label=tag)
             if ok:
                 # 回执成功 ≠ 到账。外部脚本可用 [unconfirmed] 声明「服务端发放明细
                 # 里没有今日这笔」——这时不能照常记账，标成未确认到账等下一轮/次日
@@ -412,9 +435,21 @@ def checkin(
                 # （Trae 靠菜单余额差算出来）。catalog 的 daily_amount 是预估，
                 # 服务端活动期随时会调：Trae 的免费日额度 2026-09-30 就从 150 变 100，
                 # 按常额入账会连续多记。上报多少就记多少。
+                already = claim_state == "already"
+                if already and _ledger_mirrors_today(data, acc["id"], on):
+                    # 服务端明细已由对账镜像进台账（今天这笔已经在账上）：只补
+                    # 连签标记，不再加一笔——否则「服务端已到账 + UI 脚本判 already」
+                    # 会重复记一次（LobsterAI 2026-12-19 实况）。
+                    streak = ledger.mark_claimed(data, acc["id"], on)
+                    results.append(CheckinResult(
+                        acc["id"], acc["name"], "ok",
+                        f"{detail}；台账已有服务端当日明细，未重复入账；连签 {streak}"))
+                    trace.note(f"{acc['name']} 已确认到账且台账已有同步镜像，未重复入账",
+                               label=tag)
+                    continue
                 results.append(_grant_success(acc, data, on, detail,
                                               override=_parse_granted(detail),
-                                              already=(claim_state == "already")))
+                                              already=already))
                 continue
             if acc.get("failure_is_error"):
                 results.append(CheckinResult(
@@ -513,6 +548,18 @@ def _refresh_board(data: dict[str, Any], on: date) -> None:
         trace.note(f"积分看板已刷新 {paths['markdown']}")
     except Exception as exc:  # 看板失败不牵连签到
         trace.note(f"看板刷新失败：{exc}")
+
+
+def _ledger_mirrors_today(data: dict[str, Any], account_id: str, on: date) -> bool:
+    """台账里是否已有服务端镜像的**当日**发放条目（source=sync）。
+
+    用于「领取脚本判 already、但服务端明细早已对账进账本」的情形：这时只补
+    连签标记，不再加一笔，避免同一笔到账被记两次。
+    """
+    return any(
+        str(e.get("source")) == "sync" and e.get("granted_at") == on.isoformat()
+        for e in ledger.state(data, account_id)["entries"]
+    )
 
 
 def _grant_success(acc: dict[str, Any], data: dict[str, Any], on: date, detail: str,
@@ -755,6 +802,12 @@ def sync(
         return results
     targets = [find_account(only)] if only else accounts()
     for acc in targets:
+        # 今日停用/时间窗外的账户连对账也跳过：credits_command 可能内部冷启动
+        # 客户端（AutoClaw 就是），停用日不该有任何拉起动作。
+        plan_reason = plan_mod.blocked_reason(acc["id"], on)
+        if plan_reason:
+            trace.note(f"{acc['name']} 对账跳过：{plan_reason}", label=acc["id"])
+            continue
         command = (acc.get("credits_command") or "").strip() \
             or (acc.get("status_command") or "").strip()
         if not command:

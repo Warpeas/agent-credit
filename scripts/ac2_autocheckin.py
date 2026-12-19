@@ -10,8 +10,9 @@ popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不
   3. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
      → 关掉自己拉起的实例（只杀自己的 PID 树，绝不碰主人在用的实例）
   4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
-输出 logs/ac2_autocheckin_last.json；退出码：0 已领或已在跑；2 不确定；3 让位；
-4 杀开关；1 未安装/启动失败（detail 里写明已尝试的路径）。
+输出 logs/ac2_autocheckin_last.json；退出码：0 已领/已在跑/计划停用；2 不确定；
+3 让位；1 未安装/启动失败（detail 里写明已尝试的路径）。
+停用由 checkin-plan.yaml 决定（autoclaw 一条覆盖 1.0 与 2.0），每次运行现读。
 
 2026-12-19：以前这里是「瞬时 idle<8s 就 deferred_busy」。整条链每天只在末尾
 调一次，而那之前刚跑完 UI 签到——它的真实点击/按键（mouse_event / keybd_event）
@@ -35,7 +36,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LOGDIR = ROOT / "logs"
 RESULT = LOGDIR / "ac2_autocheckin_last.json"
-OFF_SWITCH = LOGDIR / "ac2_autocheckin_off.txt"
 PROC = "AutoClaw2.exe"
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -207,13 +207,31 @@ def kill_tree(pid: int) -> None:
         log(f"close failed: {e}")
 
 
+def plan_blocked_reason() -> str:
+    """checkin-plan.yaml 是否停用 autoclaw（1.0 与 2.0 共用这一条）。
+
+    计划自 2026-12-19 起是唯一的停用机制（旧的 logs\\ac2_autocheckin_off.txt
+    临时开关已收回）：每次运行现读，读不到就按启用处理，绝不因为计划文件
+    有问题而阻断正常签到。
+    """
+    try:
+        sys.path.insert(0, str(ROOT))
+        from agent_credit import plan
+        return plan.blocked_reason("autoclaw") or ""
+    except Exception as exc:  # noqa: BLE001 - 计划读不到不阻断正常签到
+        log(f"checkin-plan unavailable: {exc}")
+        return ""
+
+
 def main() -> int:
     result = {"date": today(), "status": "", "detail": ""}
-    if OFF_SWITCH.exists():
-        result["status"] = "off"
-        log("kill switch present, skip")
+    blocked = plan_blocked_reason()
+    if blocked:
+        result["status"] = "disabled"
+        result["detail"] = blocked
+        log(f"checkin plan: {blocked}; skip (no AutoClaw2 launched)")
         _write(result)
-        return 4
+        return 0
     if proc_running(PROC):
         # 2026-12-09：不能无条件假设「在跑=已领」。跨夜常开的实例零点后不会
         # 重新触发 on_login 自动领取（今天主人就是 00:48 手动开才领到）。

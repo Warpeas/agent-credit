@@ -46,6 +46,29 @@ function Test-CursorAt([int]$x, [int]$y) {
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# 2026-12-19：签到计划（checkin-plan.yaml）是唯一的停用机制——今天停用 AutoClaw
+# （1.0 与 2.0 共用 autoclaw 这一条）就不碰客户端，直接按 skip 退出。
+# 主闸门在 checkin / _daily_chain；这里是直跑或旧入口调用时的兜底，用的仍是
+# Python 侧同一份解析器（不在这里另写 YAML 解析）。
+try {
+    $planPy = "$env:USERPROFILE\.workbuddy\binaries\python\versions\3.13.12\python.exe"
+    if (-not (Test-Path $planPy)) { $planPy = (Get-Command python -ErrorAction Stop).Source }
+    $planRaw = & $planPy -u "$root\credit.py" checkin --list --json 2>$null
+    $plan = ($planRaw -join "`n") | ConvertFrom-Json
+    $me = @($plan.accounts | Where-Object { $_.id -eq "autoclaw" }) | Select-Object -First 1
+    if ($me -and $me.state -ne "enabled") {
+        $msg = "今日停用（checkin-plan.yaml）：" + $me.detail
+        [void](Log $msg)
+        if ($OutFile) {
+            $payload = @{ status = "skip"; detail = $msg } | ConvertTo-Json -Compress
+            [System.IO.File]::WriteAllText($OutFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+        }
+        exit 0
+    }
+} catch {
+    [void](Log ("签到计划读取失败（" + $_.Exception.Message + "），继续按原流程执行"))
+}
+
 # A terminating error used to kill the script without writing any result file,
 # which made the runner wait 180s and report a bare timeout. Always surface it.
 trap {

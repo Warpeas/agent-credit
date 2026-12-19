@@ -62,6 +62,24 @@ try {
 $py = "$env:USERPROFILE\.workbuddy\binaries\python\versions\3.13.12\python.exe"
 if (-not (Test-Path $py)) { $py = (Get-Command python).Source }
 
+# ---- 签到计划（checkin-plan.yaml）：每次链路启动现读 --------------------------
+# 决定「今天签谁」。checkin 内部会按它跳过停用/时间窗外的账户；这里额外挡掉
+# checkin 之外的步骤（ac2 自动领取、AutoClaw 明细采集、Trae 补采），保证停用日
+# 不会有任何路径拉起客户端。解析只在 Python 一处（credit.py checkin --list），
+# PowerShell 只读结论，不再写第二套 YAML 解析器/临时开关。
+$planState = @{}
+try {
+    $planRaw = & $py -u "$root\credit.py" checkin --list --json 2>$null
+    $plan = ($planRaw -join "`n") | ConvertFrom-Json
+    foreach ($a in @($plan.accounts)) { $planState[[string]$a.id] = [string]$a.state }
+} catch {
+    Write-Host ("签到计划读取失败（" + $_.Exception.Message + "），按全量执行")
+}
+function Test-PlanBlocked([string]$id) {
+    if ($planState.ContainsKey($id)) { return ($planState[$id] -ne "enabled") }
+    return $false
+}
+
 # ---- 防撞锁 ----------------------------------------------------------------
 # 2026-10-29 的漏签：前一条链路 23:58 启动、跨过零点跑到 00:03，计划任务
 # IgnoreNew 把 00:00:45 的触发直接丢了。现在计划任务改 Queue（见
@@ -117,6 +135,12 @@ if ($scopedIds.Count -gt 0) {
 try {
     if ($scopedIds.Count -gt 0) {
         foreach ($id in $scopedIds) {
+            if ($id -eq "ac2") {
+                if (Test-PlanBlocked "autoclaw") { Write-Host "AutoClaw 今日停用（checkin-plan.yaml），跳过 ac2"; continue }
+            } elseif (Test-PlanBlocked $id) {
+                Write-Host ($id + " 今日停用/时间窗外（checkin-plan.yaml），跳过")
+                continue
+            }
             Write-Host ("定向重跑 " + $id + " …")
             if ($id -eq "ac2") {
                 & $py -u "$root\scripts\ac2_autocheckin.py"
@@ -210,6 +234,7 @@ try {
                         break
                     }
                     $id = $ids[$i]
+                    if (Test-PlanBlocked $id) { Write-Host ($id + " 今日停用/时间窗外（checkin-plan.yaml），续跑跳过"); continue }
                     Write-Host ("续跑 " + $id + " …")
                     Set-ChainPhase "resume" ("续跑 " + $id)
                     & $py -u "$root\credit.py" checkin --only $id
@@ -248,15 +273,19 @@ try {
     Set-ChainPhase "sync" "对账与补采（Trae / AutoClaw）"
     # Trae：checkin 里「领取 + 明细同步」已经合并做过（领取成功后趁客户端还开着开
     # IDE 窗、等扩展 dump、登记），这里先对账；只有 dump 不是今天的才补开一次 IDE 窗。
-    & $py -u "$root\credit.py" sync --only trae
-    if ($LASTEXITCODE -ne 0) {
-        # 2026-12-12：sync 失败通常是 dump 还是昨天的。即便本轮签到 pending/failed，
-        # 余额也会因为当天用量变化而漂移；不补拉就会让台账/看板一直停在旧值。
-        # 所以不再按领取结果跳过，统一补开一次 IDE 窗拿新鲜 dump 再对账。
-        $traeStatus = if ($statusOf.ContainsKey('trae')) { [string]$statusOf['trae'] } else { 'unknown' }
-        Write-Host ("Trae 明细同步失败（本轮 " + $traeStatus + "），补开 IDE 窗拉新鲜 dump 校准余额")
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\trae_credit_sync.ps1"
+    if (Test-PlanBlocked "trae") {
+        Write-Host "Trae 今日停用/时间窗外（checkin-plan.yaml）：跳过明细同步与补采"
+    } else {
         & $py -u "$root\credit.py" sync --only trae
+        if ($LASTEXITCODE -ne 0) {
+            # 2026-12-12：sync 失败通常是 dump 还是昨天的。即便本轮签到 pending/failed，
+            # 余额也会因为当天用量变化而漂移；不补拉就会让台账/看板一直停在旧值。
+            # 所以不再按领取结果跳过，统一补开一次 IDE 窗拿新鲜 dump 再对账。
+            $traeStatus = if ($statusOf.ContainsKey('trae')) { [string]$statusOf['trae'] } else { 'unknown' }
+            Write-Host ("Trae 明细同步失败（本轮 " + $traeStatus + "），补开 IDE 窗拉新鲜 dump 校准余额")
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\trae_credit_sync.ps1"
+            & $py -u "$root\credit.py" sync --only trae
+        }
     }
 
     # 看板移到链路末尾（所有 sync/补采之后）统一刷新，见下方 Set-ChainPhase "board"。
@@ -268,17 +297,21 @@ try {
     # 2026-12-19：以前整条链只调一次，一碰上键鼠门禁（idle<8s）就 deferred_busy
     # 结束，当天再也没有补跑——12-18 的路径解析修复也因此从未真正执行过。脚本
     # 内部现在会先等空闲；这里再做同一天内的有限次延迟重试（最多 3 次、间隔 120s）。
-    Set-ChainPhase "ac2_checkin" "AutoClaw2 自动签到（冷启动等领取）"
-    $ac2Day = (Get-Date).Date
-    for ($ac2Try = 1; $ac2Try -le 3; $ac2Try++) {
-        & $py -u "$root\scripts\ac2_autocheckin.py"
-        $ac2Rc = $LASTEXITCODE
-        Write-Host ("AutoClaw2 自动签到 rc=" + $ac2Rc + "（第 " + $ac2Try + "/3 次）")
-        if ($ac2Rc -ne 3) { break }
-        if ((Get-Date).Date -ne $ac2Day) { Write-Host "已跨天，不再重试 AutoClaw2"; break }
-        if ($ac2Try -lt 3) {
-            Set-ChainPhase "ac2_retry" ("AutoClaw2 让位，120s 后第 " + ($ac2Try + 1) + " 次重试")
-            Start-Sleep -Seconds 120
+    if (Test-PlanBlocked "autoclaw") {
+        Write-Host "AutoClaw 今日停用/时间窗外（checkin-plan.yaml）：跳过 2.0 自动领取（ac2）"
+    } else {
+        Set-ChainPhase "ac2_checkin" "AutoClaw2 自动签到（冷启动等领取）"
+        $ac2Day = (Get-Date).Date
+        for ($ac2Try = 1; $ac2Try -le 3; $ac2Try++) {
+            & $py -u "$root\scripts\ac2_autocheckin.py"
+            $ac2Rc = $LASTEXITCODE
+            Write-Host ("AutoClaw2 自动签到 rc=" + $ac2Rc + "（第 " + $ac2Try + "/3 次）")
+            if ($ac2Rc -ne 3) { break }
+            if ((Get-Date).Date -ne $ac2Day) { Write-Host "已跨天，不再重试 AutoClaw2"; break }
+            if ($ac2Try -lt 3) {
+                Set-ChainPhase "ac2_retry" ("AutoClaw2 让位，120s 后第 " + ($ac2Try + 1) + " 次重试")
+                Start-Sleep -Seconds 120
+            }
         }
     }
 
@@ -286,11 +319,15 @@ try {
     # 采集积分明细页（只读 UI 路线，只点余额数字/获得/加载更多/返回），再对账
     # 登记逐条到期时间。checkin 末尾的自动对账会因为没有当天采集先报一次失败——
     # 预期行为，不影响退出码；这一步才是真正的登记。
-    & $py -u "$root\scripts\autoclaw_credits_ui_capture2.py"
-    if ($LASTEXITCODE -eq 0) {
-        & $py -u "$root\credit.py" sync --only autoclaw
+    if (Test-PlanBlocked "autoclaw") {
+        Write-Host "AutoClaw 今日停用/时间窗外（checkin-plan.yaml）：跳过积分明细采集（不拉起客户端）"
     } else {
-        Write-Host ("AutoClaw 积分明细采集失败（rc=" + $LASTEXITCODE + "），本轮不登记")
+        & $py -u "$root\scripts\autoclaw_credits_ui_capture2.py"
+        if ($LASTEXITCODE -eq 0) {
+            & $py -u "$root\credit.py" sync --only autoclaw
+        } else {
+            Write-Host ("AutoClaw 积分明细采集失败（rc=" + $LASTEXITCODE + "），本轮不登记")
+        }
     }
 
     # 看板必须放在所有 sync/补采之后：checkin 末尾刷的那一版是「收尾 sync」之前的。

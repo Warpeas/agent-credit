@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ledger
+from . import plan as plan_mod
 from . import priority
 from .catalog import accounts, find_account
 from .console import use_utf8
@@ -171,6 +172,9 @@ def build(data: dict[str, Any] | None = None, on: date | None = None,
         "funded_count": len(funded),
         "account_count": len(rows),
         "accounts": rows,
+        # 今日签到计划（checkin-plan.yaml）：停用/时间窗外的账户在这里如实标出，
+        # 余额仍是账本真值——停用不改账本，只停「去拉起客户端」这个动作。
+        "plan": plan_mod.snapshot(on=on),
         "near_expiry": near,
         "burn_order": [r["id"] for r in burn_order],
         "expiry_unknown": [
@@ -204,6 +208,13 @@ def format_text(board: dict[str, Any]) -> str:
     lines.append(f"积分余额看板 · {board['date']} · 生成于 {board['generated_at']}")
     lines.append(f"合计剩余 {_fmt_int(board['total_remaining'])} ｜ 有余额 {board['funded_count']} 家"
                  f" ｜ {priority.EXPIRY_WINDOW_DAYS} 天内到期 {len(board['near_expiry'])} 笔")
+    plan_rows = (board.get("plan") or {}).get("accounts") or []
+    for a in plan_rows:
+        if a.get("state") == "disabled":
+            lines.append(f"今日停用：{a['name']} — {a['detail']}")
+    for a in plan_rows:
+        if a.get("state") == "window":
+            lines.append(f"不在时间窗：{a['name']} — {a['detail']}")
     lines.append("")
 
     funded = [r for r in board["accounts"] if r["remaining"] > 0]
@@ -281,6 +292,14 @@ def format_markdown(board: dict[str, Any]) -> str:
                  f" ｜ 有余额 **{board['funded_count']}** 家"
                  f" ｜ {priority.EXPIRY_WINDOW_DAYS} 天内到期 **{len(board['near_expiry'])}** 笔")
     lines.append("")
+    plan_rows = (board.get("plan") or {}).get("accounts") or []
+    for a in plan_rows:
+        if a.get("state") == "disabled":
+            lines.append(f"> 今日停用：**{a['name']}** — {a['detail']}")
+        elif a.get("state") == "window":
+            lines.append(f"> 不在时间窗：**{a['name']}** — {a['detail']}")
+    if any(a.get("state") != "enabled" for a in plan_rows):
+        lines.append("")
     lines.append("## 账户总表")
     lines.append("")
     lines.append("| 账户 | 余额 | 笔数 | 最近过期 | 剩余天 | 口径 | 层级 | 最近对账 |")

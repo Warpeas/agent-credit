@@ -86,7 +86,40 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_plan(as_json: bool) -> int:
+    """`checkin --list`：今天谁会签、谁停用、为什么（与 checkin 同一份解析器）。
+
+    只读，不抢签到锁、不碰客户端，_daily_chain.ps1 也用 --json 读同一份结论，
+    避免 PowerShell 再写一个 YAML 解析器。
+    """
+    from . import plan as plan_mod
+
+    snap = plan_mod.snapshot()
+    if as_json:
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        return 0
+    print(f"签到计划 · {snap['now']} · {snap['plan_file']}"
+          + ("" if snap["plan_exists"] else "（文件不存在：全部账户按默认启用）"))
+    labels = {"enabled": "启用", "disabled": "今日停用", "window": "时间窗外"}
+    for a in snap["accounts"]:
+        extra = []
+        if a.get("order") is not None:
+            extra.append(f"order={a['order']}")
+        if a.get("window"):
+            extra.append(f"window={a['window']}")
+        if a.get("claim_mode"):
+            extra.append(f"mode={a['claim_mode']}")
+        print(f"  {labels.get(a['state'], a['state']):<5} {a['id']:<16}"
+              f"{a['name']:<16}{' '.join(extra)}"
+              + (f"  {a['detail']}" if a.get("detail") else ""))
+    print("说明：文件里没有的账户默认启用；改 checkin-plan.yaml 的 "
+          "disabled_from/disabled_to 即可恢复。")
+    return 0
+
+
 def cmd_checkin(args: argparse.Namespace) -> int:
+    if args.list:
+        return _print_plan(args.json)
     # 防撞锁：每日链路用 PowerShell 端 FileShare.None 持有同名的 logs\checkin.lock，
     # 这里抢不到就说明另一条链路正在跑，别再开第二个客户端。链路自己调用时
     # （AGENT_CREDIT_LOCK_HELD=1）直接放行，不再重复抢。
@@ -636,6 +669,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="启动提示的倒计时秒数（默认 15；超时自动开始）")
     s.add_argument("--no-gate", action="store_true",
                    help="不弹启动提示、不等空闲，直接开始（无人值守/排查时用）")
+    s.add_argument("--list", action="store_true",
+                   help="只列出今天谁会签/谁停用/为什么（读 checkin-plan.yaml，不动客户端）")
+    s.add_argument("--json", action="store_true", help="配合 --list：输出 JSON")
     s.set_defaults(func=cmd_checkin)
 
     s = sub.add_parser("recommend", help="根据任务推荐用哪家")

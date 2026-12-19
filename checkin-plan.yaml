@@ -1,0 +1,35 @@
+# 每日签到计划 —— 决定「今天签谁」。
+# checkin 与 scripts\_daily_chain.ps1 每次启动都现读本文件；改这里即生效，不改代码。
+# 「怎么签」（claim_policy / claim_mode / 脚本 / 路径 / 额度口径）仍写在 catalog.yaml。
+#
+# 字段（按账户一条）：
+#   id            账户 id（catalog.yaml 里的 id；AutoClaw 1.0 与 2.0 共用 autoclaw）
+#   enabled       false = 长期停用（等价于没有日期的停用）；缺省 true
+#   disabled_from 停用起始日（含当天），YYYY-MM-DD
+#   disabled_to   停用结束日（含当天），YYYY-MM-DD；只写 from = 从那天起一直停用
+#   reason        停用原因（进 checkin 汇总与看板，说明「为什么今天不签」）
+#   order         同轮执行顺序，小的先跑；未写的账户排在显式 order 之后，按 catalog 顺序
+#   window        每日允许执行的时间窗 "HH:MM-HH:MM"（含首尾，可跨零点）
+#   timeout       外部命令超时（秒），覆盖 catalog 的 command_timeout
+#   retry         本轮外部命令失败后的重试次数（0/缺省 = 不重试）
+#
+# 语义（明确）：
+#   1. 本文件只写需要干预的账户；**没有列出的账户默认启用**，沿用 catalog 的策略。
+#   2. 停用优先级最高：日期落在 disabled_from~disabled_to 内（或 enabled: false）→
+#      该账户今天「今日停用」：不启动客户端、不点击，对账/明细采集也一并跳过
+#      （避免任何路径顺带拉起客户端）。checkin 汇总与看板显示「今日停用」，
+#      不是 pending/failed，也不会进每小时 UI 重试队列。
+#   3. AutoClaw 1.0（桌面签到）与 2.0（ac2 自动领取 / 明细采集）共用 autoclaw：
+#      停 autoclaw = 两条客户端路线一起停；明天恢复也只改这一条。
+#   4. 时间窗外不启动客户端，汇总显示「不在时间窗」。
+#
+# 自检：python credit.py checkin --list          （人读：今天谁会签、谁停用、为什么）
+#       python credit.py checkin --list --json   （脚本 / _daily_chain 读同一份结论）
+#
+# 恢复 AutoClaw（例：明天）：把下面 disabled_to 改成过去的日期，或者删掉
+# disabled_from / disabled_to 两行、整条注释掉——只改这一处。
+accounts:
+  - id: autoclaw
+    disabled_from: "2026-12-19"
+    disabled_to: "2026-12-19"
+    reason: "主人要求 2026-12-19 本机停用 AutoClaw（1.0 与 2.0，不拉起客户端）"

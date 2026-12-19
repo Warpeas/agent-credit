@@ -31,5 +31,5 @@
 accounts:
   - id: autoclaw
     disabled_from: "2026-12-19"
-    disabled_to: "2026-12-19"
-    reason: "主人要求 2026-12-19 本机停用 AutoClaw（1.0 与 2.0，不拉起客户端）"
+    disabled_to: "2026-12-20"
+    reason: "主人要求 2026-12-19~12-20 手工观察，停用 AutoClaw（1.0 与 2.0，不拉起客户端）"

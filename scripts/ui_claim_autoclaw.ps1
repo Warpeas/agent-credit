@@ -115,6 +115,41 @@ public static class Cap32 {
     uint idle = unchecked(GetTickCount() - li.dwTime);
     return idle > 1000000u ? 1000000 : (int)idle;
   }
+  // 2026-12-19：窗口枚举下沉到 C#。PowerShell 写的 EnumWindows 回调在本机拿到的
+  // 矩形恒为 0（实测 342 次回调、6 次命中进程，best 仍为 0），客户端明明开着也被
+  // 判成 notfound，随后去冷启动一个多余实例。改由 C# 一次算完。
+  public static IntPtr FindTopWindow(uint[] pids, bool requireVisible, bool needTitle,
+                                     int minW, int minH, bool skipWidget0) {
+    IntPtr best = IntPtr.Zero;
+    long bestArea = 0;
+    EnumWindows((h, lp) => {
+      uint owner = 0;
+      GetWindowThreadProcessId(h, out owner);
+      bool hit = false;
+      for (int i = 0; i < pids.Length; i++) { if (pids[i] == owner) { hit = true; break; } }
+      if (!hit) { return true; }
+      if (IsWindowVisible(h) != requireVisible) { return true; }
+      RECT r;
+      if (!GetWindowRect(h, out r)) { return true; }
+      int w = r.Right - r.Left;
+      int hh = r.Bottom - r.Top;
+      if (w <= minW || hh <= minH) { return true; }
+      if (skipWidget0) {
+        System.Text.StringBuilder cn = new System.Text.StringBuilder(256);
+        GetClassName(h, cn, 256);
+        if (cn.ToString() == "Chrome_WidgetWin_0") { return true; }
+      }
+      if (needTitle) {
+        System.Text.StringBuilder tb = new System.Text.StringBuilder(256);
+        GetWindowTextW(h, tb, 256);
+        if (tb.ToString().Trim().Length == 0) { return true; }
+      }
+      long area = (long)w * (long)hh;
+      if (area > bestArea) { bestArea = area; best = h; }
+      return true;
+    }, IntPtr.Zero);
+    return best;
+  }
   public struct RECT { public int Left, Top, Right, Bottom; }
   public struct POINT { public int X, Y; }
   public delegate bool EnumProc(IntPtr hWnd, IntPtr lp);
@@ -291,29 +326,11 @@ function Test-SamePage($before, $lines) {
 function Find-AutoClawWindow {
     # Largest visible top-level window of any AutoClaw process. MainWindowHandle
     # can point at tiny helper popups (update banners etc.), so enumerate.
-    $script:BestHwnd = [IntPtr]::Zero
-    $script:BestArea = 0
-    $pidSet = @{}
-    Get-Process AutoClaw -ErrorAction SilentlyContinue | ForEach-Object { $pidSet[[uint32]$_.Id] = $true }
-    if ($pidSet.Count -eq 0) { return [IntPtr]::Zero }
-    $cb = [Cap32+EnumProc]{
-        param($h, $lp)
-        $owner = [uint32]0
-        [Cap32]::GetWindowThreadProcessId($h, [ref]$owner) | Out-Null
-        if ($pidSet.ContainsKey($owner) -and [Cap32]::IsWindowVisible($h)) {
-            $r = New-Object Cap32+RECT
-            [Cap32]::GetWindowRect($h, [ref]$r) | Out-Null
-            $w = $r.Right - $r.Left
-            $hh = $r.Bottom - $r.Top
-            if ($w -gt 500 -and $hh -gt 400 -and ($w * $hh) -gt $script:BestArea) {
-                $script:BestHwnd = $h
-                $script:BestArea = $w * $hh
-            }
-        }
-        return $true
-    }
-    [Cap32]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-    return $script:BestHwnd
+    # 2026-12-19：枚举交给 C#（见 Cap32.FindTopWindow）。原来的 PowerShell 回调
+    # 在本机读到的矩形恒为 0，客户端开着也会返回 0 → 误判 notfound → 冷启动。
+    $pids = @(Get-Process AutoClaw -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+    if ($pids.Count -eq 0) { return [IntPtr]::Zero }
+    return [Cap32]::FindTopWindow($pids, $true, $false, 500, 400, $false)
 }
 
 function Restore-HiddenAutoClawWindow {
@@ -321,35 +338,10 @@ function Restore-HiddenAutoClawWindow {
     # 窗口，旧逻辑会白等 60 秒。枚举同进程的隐藏窗口，按「大 + 有标题 + 非黑窗」
     # 选主窗口，SW_RESTORE 还原。
     $script:HidHwnd = [IntPtr]::Zero
-    $script:HidArea = 0
-    $pidSet = @{}
-    Get-Process AutoClaw -ErrorAction SilentlyContinue | ForEach-Object { $pidSet[[uint32]$_.Id] = $true }
-    if ($pidSet.Count -eq 0) { return [IntPtr]::Zero }
-    $cb = [Cap32+EnumProc]{
-        param($h, $lp)
-        $owner = [uint32]0
-        [Cap32]::GetWindowThreadProcessId($h, [ref]$owner) | Out-Null
-        if ($pidSet.ContainsKey($owner)) {
-            if ([Cap32]::IsWindowVisible($h)) { return $true }
-            $r = New-Object Cap32+RECT
-            [Cap32]::GetWindowRect($h, [ref]$r) | Out-Null
-            $w = $r.Right - $r.Left
-            $hh = $r.Bottom - $r.Top
-            if ($w -le 500 -or $hh -le 400) { return $true }
-            $sb = New-Object System.Text.StringBuilder 256
-            [void][Cap32]::GetWindowTextW($h, $sb, 256)
-            if ([string]::IsNullOrWhiteSpace($sb.ToString())) { return $true }
-            $cn = New-Object System.Text.StringBuilder 256
-            [void][Cap32]::GetClassName($h, $cn, 256)
-            if ($cn.ToString() -eq 'Chrome_WidgetWin_0') { return $true }
-            if (($w * $hh) -gt $script:HidArea) {
-                $script:HidArea = $w * $hh
-                $script:HidHwnd = $h
-            }
-        }
-        return $true
-    }
-    [Cap32]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+    $pids = @(Get-Process AutoClaw -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+    if ($pids.Count -eq 0) { return [IntPtr]::Zero }
+    # 隐藏窗口：要标题、跳过 Chrome_WidgetWin_0（Chromium 的黑窗），枚举同样交给 C#。
+    $script:HidHwnd = [Cap32]::FindTopWindow($pids, $false, $true, 500, 400, $true)
     if ($script:HidHwnd -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
     Log ("main window hidden (tray?); restoring hwnd=" + $script:HidHwnd)
     [void][Cap32]::ShowWindow($script:HidHwnd, 9)   # SW_RESTORE

@@ -257,6 +257,11 @@ def client_owns_point(hwnd: int, x: int, y: int) -> bool:
           -> Tauri Window(客户端)          ← 主窗口
     所以正确判据是 **GetAncestor(pointWin, GA_ROOT) == 主窗口 hwnd**：
     点确实在客户端窗口里就是它；点了别人的窗口则 GA_ROOT 是别人的，照样能拦。
+
+    2026-12-19 补充（与 win_click.ps1 统一）：Chromium/WebView2 常把命中结果报成
+    **同进程子窗**，而 GetAncestor 在某些壳层（Tauri WRY、Chrome_WidgetWin_0）
+    会走到比主窗更外层，于是「明明窗口在最前」被判成被遮挡。现在「命中窗口与
+    目标窗口**同进程**」也算属于本客户端——它照样能把别人的窗口拦在外面。
     """
     pt = _POINT(x, y)
     top = int(user32.WindowFromPoint(pt) or 0)
@@ -265,7 +270,26 @@ def client_owns_point(hwnd: int, x: int, y: int) -> bool:
     if top == hwnd:
         return True
     root = int(user32.GetAncestor(top, GA_ROOT) or 0)
-    return root == hwnd
+    if root == hwnd:
+        return True
+    return win_pid(top) == win_pid(hwnd)
+
+
+def window_on_top(hwnd: int, x: int | None = None, y: int | None = None) -> bool:
+    """窗口是否真的「在顶」——可见 + 该屏幕点最上层窗口属于本客户端。
+
+    这是 2026-12-19 统一后的点击闸门（与 win_click.ps1 同口径）：
+    不再要求 `GetForegroundWindow() == hwnd`。Chromium/WebView2 会把前台报告成
+    子窗口或壳层窗口，旧判据因此经常在窗口明明最前时中止整条签到。
+    """
+    if not user32.IsWindowVisible(hwnd):
+        return False
+    if x is None or y is None:
+        r = win_rect(hwnd)
+        if r is None:
+            return False
+        x, y = (int(r.left) + int(r.right)) // 2, (int(r.top) + int(r.bottom)) // 2
+    return client_owns_point(hwnd, int(x), int(y))
 
 
 def ensure_foreground(hwnd: int) -> bool:
@@ -1364,15 +1388,16 @@ def main() -> int:
                          "UIA 不可用；屏外模式不回退到可见像素路径（可用 --no-offscreen 强制旧路径）")
             return 2
 
-    if not ensure_foreground(hwnd):
-        # ⚠️ 硬闸门：这个脚本用**屏幕捕获**取图，客户端不在前台时抓到的是
-        # 别人窗口（2026-10-11 实测抓到了 WorkBuddy），继续跑就等于在别人的
-        # 窗口上按坐标盲点——那正是「把登录态点没了」这类事故的成因。
-        # 宁可漏签一天，也不能盲点。
-        log("ensure_foreground FAILED; refusing to click on an unverified window")
+    if not ensure_foreground(hwnd) and not window_on_top(hwnd):
+        # ⚠️ 硬闸门（2026-12-19 改判据）：这个脚本用**屏幕捕获**取图，抓到的必须
+        # 是客户端自己的画面，否则继续跑就等于在别人的窗口上按坐标盲点。
+        # 旧判据要求 GetForegroundWindow()==hwnd，WebView2/Tauri 壳层下常误判
+        # （窗口明明最前，却报「不在前台」→ 整条签到中止）。新判据：
+        # 可见 + 窗口中心点最上层窗口属于本客户端（同进程/同根）即放行。
+        log("window not on top; refusing to click on an unverified window")
         _cleanup(launched_by_us, prev_foreground)
         write_result("pending",
-                     "MonkeyCode 未能置于前台或仍不可见，无法确认截图来自本客户端；"
+                     "MonkeyCode 窗口未可见或窗口中心被其它窗口覆盖，无法确认截图来自本客户端；"
                      "为避免在别的窗口上盲点，未做任何点击，不入账")
         return 2
     time.sleep(0.6)
@@ -1380,7 +1405,7 @@ def main() -> int:
     X, Y, W, H = r.left, r.top, r.right - r.left, r.bottom - r.top
     visible = bool(user32.IsWindowVisible(hwnd))
     owns = client_owns_point(hwnd, X + W // 2, Y + H // 2)
-    log(f"hwnd={hwnd} RECT={X},{Y} {W}x{H} foreground=ok visible={visible} center_owned_by_client={owns}")
+    log(f"hwnd={hwnd} RECT={X},{Y} {W}x{H} on_top={window_on_top(hwnd)} visible={visible} center_owned_by_client={owns}")
     if not visible or not owns:
         # 「前台」这个判据会被隐藏窗口骗过（GetForegroundWindow 会返回隐藏窗口），
         # 所以再加一道**像素归属**校验：窗口中心那一点最上层的窗口必须是本客户端的。
@@ -1453,16 +1478,17 @@ def main() -> int:
             px, w, h = screen_shot(X, Y, W, H)
 
         # 等渲染这段时间里焦点可能被别人抢走，动坐标前再确认一次：
-        # 前台 + 可见 + 窗口中心确实属于本客户端，否则后面所有点击都会落在别人的窗口上。
-        if not (ensure_foreground(hwnd)
-                and user32.IsWindowVisible(hwnd)
-                and client_owns_point(hwnd, X + W // 2, Y + H // 2)):
-            log("foreground/visibility/ownership lost before clicking; abort instead of blind-clicking")
-            _cleanup(launched_by_us, prev_foreground)
-            write_result("pending",
-                         "MonkeyCode 在前台确认环节失去焦点或被遮挡；为避免在别的窗口上盲点，"
-                         "未做任何点击，不入账")
-            return 2
+        # 2026-12-19 新口径：以「可见 + 窗口中心属于本客户端」为准，不再强制
+        # GetForegroundWindow()==hwnd（WebView2/Tauri 壳层下会误判成失焦）。
+        if not window_on_top(hwnd):
+            ensure_foreground(hwnd)          # 尽力而为，不是硬条件
+            if not window_on_top(hwnd):
+                log("window lost top-most ownership before clicking; abort instead of blind-clicking")
+                _cleanup(launched_by_us, prev_foreground)
+                write_result("pending",
+                             "MonkeyCode 点击前确认失守（窗口不可见或被遮挡）；为避免在别的窗口上盲点，"
+                             "未做任何点击，不入账")
+                return 2
 
         def count_green(img) -> int:
             """积分卡片的绿色特征（「695」数字 + 「签到 +100」链接）。

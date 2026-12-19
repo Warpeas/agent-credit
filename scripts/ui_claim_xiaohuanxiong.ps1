@@ -36,7 +36,16 @@ public static class XiaoHuanNative {
   [DllImport("user32.dll")] public static extern void mouse_event(int dwFlags, int dx, int dy, int dwButtons, int dwExtraInfo);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr h, EnumProc cb, IntPtr lp);
+  [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
   public struct POINT { public int X; public int Y; }
+  public delegate bool EnumProc(IntPtr h, IntPtr lp);
 }
 "@
 
@@ -54,6 +63,8 @@ if (-not $Today) { $Today = (Get-Date).ToString("yyyy-MM-dd") }
 $grantDay = [datetime]::ParseExact($Today, "yyyy-MM-dd", $null)
 $expectedExpiry = $grantDay.AddDays(6).ToString("MM-dd")
 $patterns = @($ProcessMatch.Split("|") | Where-Object { $_ })
+# 「领取积分」按钮的控件名（2026-12-19：兼容签到文案的几种写法，UIA 优先按名触发）
+$ClaimPattern = "^(领取积分|立即签到|签到领取|签到领积分)$"
 
 # 1) 附加到已运行的主窗口（绝不启动、绝不重启客户端）
 $proc = $null
@@ -76,6 +87,63 @@ Start-Sleep -Milliseconds 400
 Start-Sleep -Milliseconds 500
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)
 if (-not $root) { Save-Result "failed" "无法附加 UI Automation（不重启客户端，请手动打开积分页后重试）" }
+
+# 0) 打开 Electron 的无障碍树（2026-12-19）：Electron 默认不暴露网页内容，
+#    给渲染子窗发 WM_GETOBJECT(0x3D)+OBJID_CLIENT(-4) 后 UIA 才能按控件名找到
+#    「领取积分」。拿不到就照旧走坐标/文字判定，不影响下面流程。
+function Enable-AccessibilityTree([IntPtr]$hwnd) {
+    $script:renderers = 0
+    $cb = [XiaoHuanNative+EnumProc]{
+        param($c, $lp)
+        $sb = New-Object System.Text.StringBuilder 256
+        [void][XiaoHuanNative]::GetClassName($c, $sb, 256)
+        $cls = $sb.ToString()
+        if ($cls -like "*RenderWidgetHost*" -or $cls -like "*Chrome*") {
+            [void][XiaoHuanNative]::SendMessage($c, 0x003D, [IntPtr]::Zero, [IntPtr](-4))
+            $script:renderers++
+        }
+        return $true
+    }
+    [void][XiaoHuanNative]::EnumChildWindows($hwnd, $cb, [IntPtr]::Zero)
+    return $script:renderers
+}
+$renderers = Enable-AccessibilityTree $proc.MainWindowHandle
+if ($renderers -gt 0) { Start-Sleep -Milliseconds 900 }
+Write-Output "#a11y renderers=$renderers"
+
+# 窗口「在顶」判定（2026-12-19 统一口径，与 win_click.ps1 一致）：
+# Electron/Chromium 的命中结果是**同进程子窗口**（Chrome Legacy Window /
+# Chrome_RenderWidgetHostHWND），旧判定要求 hwnd 相等 → 明明窗口在最前也误报
+# 「不在顶」并中止。现在：命中窗口与目标窗口**同进程**即视为在顶；
+# 另外保留 GetAncestor(GA_ROOT) 相等与 hwnd 相等的判定兜住浏览器壳层差异。
+function Test-WindowOnTop([IntPtr]$h, [int]$x = -1, [int]$y = -1) {
+    if (-not [XiaoHuanNative]::IsWindowVisible($h)) { return $false }
+    if ($x -lt 0 -or $y -lt 0) {
+        $p = New-Object XiaoHuanNative+POINT
+        [void][XiaoHuanNative]::GetCursorPos([ref]$p)
+        $x = [int]$p.X; $y = [int]$p.Y
+    }
+    $pt = New-Object XiaoHuanNative+POINT
+    $pt.X = $x; $pt.Y = $y
+    $hit = [XiaoHuanNative]::WindowFromPoint($pt)
+    if ($hit -eq [IntPtr]::Zero) { return $false }
+    if ($hit -eq $h) { return $true }
+    $hp = [uint32]0
+    [void][XiaoHuanNative]::GetWindowThreadProcessId($hit, [ref]$hp)
+    $tp = [uint32]0
+    [void][XiaoHuanNative]::GetWindowThreadProcessId($h, [ref]$tp)
+    if ($hp -eq $tp) { return $true }
+    return ([XiaoHuanNative]::GetAncestor($hit, 2) -eq $h)
+}
+
+# 优先用 UIA 触发（InvokePattern），失败再由调用方退回拟人坐标点击。
+function Invoke-Element($el) {
+    try {
+        $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $pat.Invoke()
+        return $true
+    } catch { return $false }
+}
 
 $types = @(
     [System.Windows.Automation.ControlType]::Button,
@@ -158,6 +226,16 @@ function Click-ElementHuman($el) {
         Start-Sleep -Milliseconds ([int](Get-Rand 180 420))
         Move-CursorHuman $x $y
         Start-Sleep -Milliseconds ([int](Get-Rand 60 180))
+        # 点击前最后一道闸：落点处最上层窗口必须属于本客户端（同进程或同根）。
+        # 被别的窗口盖住时宁可放弃，也不在别人的窗口上盲点。
+        if (-not (Test-WindowOnTop $proc.MainWindowHandle $x $y)) {
+            [void][XiaoHuanNative]::SetForegroundWindow($proc.MainWindowHandle)
+            Start-Sleep -Milliseconds 500
+            if (-not (Test-WindowOnTop $proc.MainWindowHandle $x $y)) {
+                Write-Output "#click: 落点 $x,$y 不在客户端最上层，放弃点击"
+                return $false
+            }
+        }
         [XiaoHuanNative]::mouse_event(0x0002, 0, 0, 0, 0)          # 按下
         Start-Sleep -Milliseconds ([int](Get-Rand 70 150))         # 按住时长随机
         # 按住期间 1~2px 微漂移：真人的手不会纹丝不动
@@ -219,7 +297,7 @@ function Test-AlreadyClaimed {
     # 「积分已到账」是领取成功后的明确到账态，单独即可判成功（带「消耗 N 积分」一起出现）
     if ($body -match "积分已到账") { return $true }
     if ($body -match "今日积分已领取|已领取|今日已领") {
-        $btn = Find-ElementByName "^领取积分$" $true
+        $btn = Find-ElementByName $ClaimPattern $true
         if (-not $btn) { return $true }
     }
     return $false
@@ -239,10 +317,21 @@ if (Test-AlreadyClaimed) {
     Save-Result "already" ("客户端显示今日积分已领取（未在明细匹配到今日 +$ExpectedAmount 条目，按界面「已领取」态判成功）[granted] $ExpectedAmount")
 }
 
-# 5) 待领取 → 点「领取积分」，随后只判断「出滑块」或「已领取」，不判定其他成功
-$claimBtn = Find-ElementByName "^领取积分$" $true
+# 5) 待领取 → 先 UIA 按控件名触发「领取积分」，拿不到/触发失败再退回拟人坐标点击；
+#    随后只判断「出滑块」或「已领取」，不判定其他成功
+$claimBtn = Find-ElementByName $ClaimPattern $true
 if ($claimBtn) {
-    [void](Click-ElementHuman $claimBtn)
+    $how = "UIA InvokePattern"
+    if (Invoke-Element $claimBtn) {
+        Write-Output "#claim: UIA 按控件名触发成功"
+        Start-Sleep -Milliseconds 800
+    } else {
+        $how = "拟人坐标点击"
+        Write-Output "#claim: UIA 触发失败，退回拟人坐标点击"
+        if (-not (Click-ElementHuman $claimBtn)) {
+            Save-Result "pending" ("找到「领取积分」按钮，但落点不在客户端最上层（同进程校验失败）；为避免在别的窗口上盲点，本次未点击，请人工确认领取状态")
+        }
+    }
     # 等待领取结果（滑块验证 / 已领取 / 积分已到账 / 明细条目）。25s：00:13 那轮
     # 15s 没等到「已领取」其实已到账，放宽窗口降低误报 pending。
     $waitDeadline = (Get-Date).AddSeconds(25)
@@ -257,13 +346,13 @@ if ($claimBtn) {
         if (Test-AlreadyClaimed) {
             $entry = [regex]::Match($body, $entryPattern)
             if ($entry.Success) {
-                Save-Result "ok" ("已点击「领取积分」并确认明细：$Today 00:00 发放 +$ExpectedAmount，有效期至 $expectedExpiry 24:00 [granted] $ExpectedAmount")
+                Save-Result "ok" ("已通过$how触发「领取积分」并确认明细：$Today 00:00 发放 +$ExpectedAmount，有效期至 $expectedExpiry 24:00 [granted] $ExpectedAmount")
             }
-            Save-Result "already" ("已点击「领取积分」，界面显示今日积分已领取 [granted] $ExpectedAmount")
+            Save-Result "already" ("已通过$how触发「领取积分」，界面显示今日积分已领取 [granted] $ExpectedAmount")
         }
     }
     $nearby = @($names | Where-Object { $_ -match "领取|积分|到账|安全|滑块|^\+" } | Select-Object -Last 12) -join " | "
-    Save-Result "pending" ("已点击「领取积分」，但未在 25s 内确认结果（既未出滑块、也未显示已领取/积分已到账）；当前页面: " + $nearby + "。请人工确认领取状态")
+    Save-Result "pending" ("已通过$how触发「领取积分」，但未在 25s 内确认结果（既未出滑块、也未显示已领取/积分已到账）；当前页面: " + $nearby + "。请人工确认领取状态")
 }
 
 # 6) 找不到「领取积分」按钮，也无已领取证据 —— 安全放弃，不重启客户端

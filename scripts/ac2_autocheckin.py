@@ -6,12 +6,19 @@
 popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不开 2.0 就会漏领
 （11-30 双端都没开=断签实证）。本脚本：
   1. 2.0 已在跑 → 跳过（它自己的启动已处理当日领取）
-  2. 主人 60s 内有键鼠活动 → 让位退出（绝不硬抢前台）
+  2. 键鼠门禁：先等空闲（默认最多 60s），等不到才让位退出（绝不硬抢前台）
   3. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
      → 关掉自己拉起的实例（只杀自己的 PID 树，绝不碰主人在用的实例）
   4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
 输出 logs/ac2_autocheckin_last.json；退出码：0 已领或已在跑；2 不确定；3 让位；
 4 杀开关；1 未安装/启动失败（detail 里写明已尝试的路径）。
+
+2026-12-19：以前这里是「瞬时 idle<8s 就 deferred_busy」。整条链每天只在末尾
+调一次，而那之前刚跑完 UI 签到——它的真实点击/按键（mouse_event / keybd_event）
+会重置 GetLastInputInfo（离线实测：这两个会归零，SetCursorPos 和合成 WM_* 消息
+不会）。于是 ac2 每次正好在「自己的输入刚过去 7s」时被判成主人在用，整条自动
+路线形同虚设（12-11 只成功过一次，还是 idle=94s 的偶然）。现在改成有上限地等
+到连续 8s 无输入；等不到才让位，交给 _daily_chain.ps1 当天有限次重试。
 """
 from __future__ import annotations
 
@@ -37,6 +44,11 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
 POLL_TIMEOUT_S = 90
 POLL_STEP_S = 5
+# 键鼠门禁：连续 IDLE_QUIET_S 无输入即可开跑；最多等 IDLE_WAIT_S 秒再让位。
+# 阈值仍是 8s（主人真在敲键/动鼠标时，输入事件会不断把 idle 归零，等不到）。
+IDLE_QUIET_S = 8
+IDLE_WAIT_S = 60
+IDLE_POLL_S = 1.0
 
 
 class _LASTINPUTINFO(ctypes.Structure):
@@ -50,6 +62,27 @@ def idle_seconds() -> int:
         return 999999
     tick = ctypes.windll.kernel32.GetTickCount()
     return int(((tick - li.dwTime) & 0xFFFFFFFF) / 1000)
+
+
+def wait_for_owner_idle(quiet_s: int = IDLE_QUIET_S,
+                        max_wait_s: int = IDLE_WAIT_S) -> tuple[bool, int, float]:
+    """等连续 quiet_s 秒无输入；返回 (是否等到, 最后 idle 秒数, 实际等待秒数)。
+
+    为什么不是取一次样就判：GetLastInputInfo 把自动化注入的真实输入也算进去
+    （mouse_event / keybd_event 会归零；SetCursorPos 和合成 WM_* 消息不会，离线
+    实测）。上一步 UI 签到刚点完/按过 Alt，瞬时取样必然误判成「主人在用」。
+    等一会儿（最多 max_wait_s）自己的输入就滑出窗口；真有人在用时输入事件会
+    持续把 idle 压回去，等不到就让位。
+    """
+    t0 = time.monotonic()
+    while True:
+        idle = idle_seconds()
+        if idle >= quiet_s:
+            return True, idle, time.monotonic() - t0
+        waited = time.monotonic() - t0
+        if waited >= max_wait_s:
+            return False, idle, waited
+        time.sleep(min(IDLE_POLL_S, max_wait_s - waited))
 
 
 def proc_running(name: str) -> bool:
@@ -195,14 +228,19 @@ def main() -> int:
     # 2026-12-09：旧阈值 60s 太保守——主人凌晨常在用电脑（idle=0~13s），
     # 历史 8 次全部 deferred_busy、0 次真正领过，等于这条自动路线形同虚设。
     # 放宽到 8s：只在真正敲键/动鼠标的那一刹那让位，不再整分钟放弃。
+    # 2026-12-19：8s 仍不够——上一步 UI 签到的真实点击/按键（mouse_event /
+    # keybd_event）会把 idle 打到 0~7s，取一次样就判等于永远命中让位。
+    # 改成等到连续 8s 无输入（最多 60s）。
     # 启动改最小化（STARTF_USESHOWWINDOW+SW_MINIMIZE），避免弹窗抢焦点打扰。
-    idle = idle_seconds()
-    if idle < 8:
+    quiet, idle, waited = wait_for_owner_idle()
+    if not quiet:
         result["status"] = "deferred_busy"
-        result["detail"] = f"idle={idle}s"
-        log(f"owner active (idle={idle}s), deferred to next trigger")
+        result["detail"] = f"idle={idle}s（等了 {int(waited)}s 仍有键鼠输入）"
+        log(f"owner active (idle={idle}s after {int(waited)}s wait), deferred to next trigger")
         _write(result)
         return 3
+    if waited >= 1:
+        log(f"idle gate: waited {int(waited)}s for continuous {IDLE_QUIET_S}s quiet (idle={idle}s)")
 
     exe, candidates = client_exe()
     if exe is None:

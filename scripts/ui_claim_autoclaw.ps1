@@ -593,6 +593,51 @@ function Find-CheckinAnchor($lines) {
     return $null
 }
 
+# 2026-12-19：先判页面再动手。以前点完入口就死等 90s，并按时钟（20s/45s）盲点
+# 「灵感与活动」；实测会点到活动卡片/聊天区，页面被带进聊天/调研报告页，越等越
+# 不可能出签到卡（ASUS 00:04 那轮 OCR 抓到的就是聊天页）。现在只认「活动页」：
+# 有「赚积分任务」分区或正文里的签到锚点；不是就先导航过去，导航次数用尽立刻
+# 如实报 pending，而不是靠延长等待碰运气。
+function Get-PageKind($lines) {
+    # activity = 活动页（有赚积分任务/签到卡）；inspiration = 灵感与活动落地页；
+    # other = 首页/聊天/调研报告等其它页面。
+    $hasTask = $false
+    $hasInsp = $false
+    foreach ($l in $lines) {
+        if (-not $l.text) { continue }
+        if ($l.text -eq "每日签到" -or $l.text.Contains("赚积分任务")) { $hasTask = $true }
+        if ($l.text.Contains("近期活动")) { $hasInsp = $true }
+        # 左侧导航项「0灵感与活动」(x<600) 只说明入口在侧栏，页面本身还在首页/聊天；
+        # 只有正文里的「灵感与活动」标题才算落地页。
+        if ($l.text.Contains("灵感与活动") -and $l.x -gt 600) { $hasInsp = $true }
+    }
+    if ($hasTask) { return "activity" }
+    if ($hasInsp) { return "inspiration" }
+    return "other"
+}
+
+function Test-OnActivityPage($lines) {
+    # 「活动页」的判据：出现赚积分任务分区。只有锚点没有分区标题时，要求锚点
+    # 在正文区（OCR 坐标 x>600）——首页/侧栏的引导文案一律不算。
+    foreach ($l in $lines) {
+        if ($l.text -and $l.text.Contains("赚积分任务")) { return $true }
+    }
+    $a = Find-CheckinAnchor $lines
+    return [bool]($a -and $a.x -gt 600)
+}
+
+function Find-NavEntry($lines) {
+    # 只认左侧导航区的入口（x<600）。活动页正文里也有「灵感与活动」标题，
+    # 12-19 就是被正文 (1281,361) 那一处命中带进聊天页的——导航必须点侧栏。
+    foreach ($kw in @("灵感与活动", "我的积分", "积分获取指南")) {
+        $hit = Find-WordHit $lines $kw
+        if ($hit -and $hit.x -lt 600) { return $hit }
+        $line = Find-Line $lines $kw
+        if ($line -and $line.x -lt 600) { return $line }
+    }
+    return $null
+}
+
 # --- 方案甲：屏外点击的三级机制（M1/M4 的定义在文件头部，调用点更早） --------
 
 function Send-SynthMouse([int]$ax, [int]$ay, [switch]$HoverOnly) {
@@ -660,6 +705,38 @@ function Send-SynthPageKey([int]$vk) {
     [Cap32]::SendMessageTimeout($hwnd, 0x0100, [UIntPtr]::new([uint64]$vk), [IntPtr]::Zero, 0, 1000, [ref]$res) | Out-Null
     Start-Sleep -Milliseconds 80
     [Cap32]::SendMessageTimeout($hwnd, 0x0101, [UIntPtr]::new([uint64]$vk), [IntPtr]::Zero, 0, 1000, [ref]$res) | Out-Null
+}
+
+function Send-SynthWheel([double]$fx = 0.55, [double]$fy = 0.55, [int]$notches = -3) {
+    # 滚活动页正文的屏外版本（WM_MOUSEWHEEL）。PageDown 走键盘焦点，实测会被
+    # 聊天输入框吃掉、活动列表纹丝不动；滚轮消息按屏幕坐标投给该点下的窗口，
+    # 更贴合懒加载列表。坐标按窗口尺寸取比例，换机器/换分辨率都不用改。
+    $cr = New-Object Cap32+RECT
+    [Cap32]::GetWindowRect($hwnd, [ref]$cr) | Out-Null
+    $w = $cr.Right - $cr.Left
+    $h = $cr.Bottom - $cr.Top
+    if ($w -le 0 -or $h -le 0) { return }
+    $sp = [Cap32+POINT]::new()
+    $sp.X = $cr.Left + [int]($w * $fx)
+    $sp.Y = $cr.Top + [int]($h * $fy)
+    $target = $hwnd
+    $top = [Cap32]::WindowFromPoint($sp)
+    if ($top -ne [IntPtr]::Zero) {
+        $pidTop = [uint32]0
+        $pidMain = [uint32]0
+        [Cap32]::GetWindowThreadProcessId($top, [ref]$pidTop) | Out-Null
+        [Cap32]::GetWindowThreadProcessId($hwnd, [ref]$pidMain) | Out-Null
+        if ($pidTop -eq $pidMain) { $target = $top }
+    }
+    $lp = [IntPtr]((($sp.Y -band 0xFFFF) * 65536) -bor ($sp.X -band 0xFFFF))
+    # wParam：HIWORD=delta（负数是滚轮向下），LOWORD=按键状态。PowerShell 的
+    # [uint64] 转换不接受负数，先按 32 位无符号掩码再转（0xFFFFFFFF 字面量是
+    # int32 的 -1，这里必须用 4294967295 才不会把负数原样带过去）。
+    $delta = [int64]($notches * 120)
+    $raw = [int64]($delta -shl 16)
+    $wp = [UIntPtr]::new([uint64]($raw -band 4294967295))
+    $res = [IntPtr]::Zero
+    [Cap32]::SendMessageTimeout($target, 0x020A, $wp, $lp, 0, 1000, [ref]$res) | Out-Null
 }
 
 function Invoke-AtPoint([int]$ax, [int]$ay) {
@@ -896,113 +973,104 @@ Close-AdOverlays
 Start-Sleep -Seconds 2
 $lines = Get-OcrLinesSafe
 if ($null -eq $lines) { Out-Json "pending" "AutoClaw 未在前台（请点击其窗口后重试）" }
-$anchor = Find-CheckinAnchor $lines
-if (-not $anchor) {
-    # Homepage has no check-in content; navigate via the bottom-left entry first.
-    # 按词定位：避免整行中心点偏到相邻元素（如「灵感与活动每日签到赚积分」合并行）
-    # 入口找不到大概率是广告还盖着（或页面没加载完），多试几轮而不是一次就放弃。
-    $entry = $null
-    foreach ($try in 1..3) {
-        $entry = Find-WordHit $lines "灵感与活动"
-        if (-not $entry) { $entry = Find-Line $lines "灵感与活动" }
-        if (-not $entry) { $entry = Find-WordHit $lines "我的积分" }
-        if (-not $entry) { $entry = Find-Line $lines "我的积分" }
-        if ($entry) { break }
-        Start-Sleep -Seconds 5
-        Close-AdOverlays
-        $lines = Get-OcrLinesSafe
-        if ($null -eq $lines) { Out-Json "pending" "AutoClaw 不在前台，无法确认页面" }
-    }
-    if (-not $entry) {
-        Out-Json "pending" ("未找到入口（灵感与活动/我的积分），已重试 3 轮；页面文字: " + (($lines | Select-Object -First 6 | ForEach-Object { $_.text }) -join "/"))
-    }
-    if ($DryRun) {
-        # DryRun 也要点开入口：签到卡片在灵感中心里，不点开只能看到首页，
-        # 拿不到真正的锚点布局。这只是切换视图，不领积分；
-        # 真正的签到按钮由后面的 DryRun 分支拦住。
-        Write-Output ("[dryrun] 点开入口: " + $entry.text + " @ " + ($entry.x + [int]($entry.w / 2)) + "," + ($entry.y + [int]($entry.h / 2)))
-    }
-    Log ("step: 点开入口 " + $entry.text)
-    $beforeSig = Get-SigSet $lines
-    $entryX = $entry.x + [int]($entry.w / 2)
-    $entryY = $entry.y + [int]($entry.h / 2)
-    Click-At $entryX $entryY
 
-    # 灵感中心的卡片是云端下发的，冷启动/网络慢时常常要几十秒才渲染出来。
-    # 2026-12-18：连续 6 天在「点入口后 30s」判 pending，实况就是等得太短，
-    # 加上入口点击偶尔被 CEF 吞掉（页面纹丝不动）。现在不缩短等待，改成：
-    #   1) 默认等满 $CardWaitSec（90s），每 5s 一轮 OCR；
-    #   2) 20s / 45s 各重试一次入口（真实点击，仅当入口还在屏幕上）；
-    #   3) 看到「近期活动 / 赚积分任务」说明已在活动页，发 PageDown 触发列表懒加载；
-    #   4) 页面出现「加载中 / 正在加载」时额外续 15s（最多 +45s）。
+# 首屏先判页面：只有确认在活动页才允许点锚点。聊天/调研报告页里也可能 OCR 出
+# 「每日签到」字样，不判页面就点等于盲点（ASUS 12-19 那轮的教训）。
+$pageKind = Get-PageKind $lines
+$anchor = Find-CheckinAnchor $lines
+if ($anchor -and -not (Test-OnActivityPage $lines)) {
+    Log ("step: 读到「每日签到」但页面不是活动页（kind=" + $pageKind + "），不点击，先导航")
     $anchor = $null
-    $entryRetriedOnce = $false
-    $reopenAt = @(20, 45)
-    $reopened = 0
-    $reopenTotal = 0
-    $scrolled = $false
-    $extraWait = 0
+}
+if ($anchor) { Log ("step: 已在活动页，锚点 " + $anchor.x + "," + $anchor.y) }
+
+if (-not $anchor) {
+    # 不在活动页：按「判页面 → 滚正文 / 重新导航」推进，导航次数用尽就如实报
+    # pending。不再按时钟盲点入口，也不无限延长等待（12-19 复盘）。
     $startedAt = Get-Date
     $deadline = $startedAt.AddSeconds($CardWaitSec)
-    $round = 0
+    $navTries = 0
+    $maxNav = 4
+    $scrolls = 0
+    $maxScrolls = 3
+    $lastKind = ""
     while ((Get-Date) -lt $deadline) {
-        $round++
-        Start-Sleep -Seconds 5
+        $kind = Get-PageKind $lines
+        if ($kind -ne $lastKind) {
+            Log ("step: 页面状态 " + $lastKind + "→" + $kind)
+            Dump-Ocr $lines ("page-" + $kind)
+            $lastKind = $kind
+        }
+        $elapsed = [int]((Get-Date) - $startedAt).TotalSeconds
+        if ($kind -eq "activity") {
+            # 严格匹配：首页「每日签到赚积分」这类引导文案会假阳性，Find-CheckinAnchor 已排除
+            $anchor = Find-CheckinAnchor $lines
+            if ($anchor) {
+                Log ("step: 活动页就绪，锚点 " + $anchor.x + "," + $anchor.y + "（elapsed=" + $elapsed + "s）")
+                break
+            }
+            if ($scrolls -lt $maxScrolls) {
+                $scrolls++
+                Log ("step: 活动页已到但签到卡未渲染，滚正文第 " + $scrolls + "/" + $maxScrolls + " 次（elapsed=" + $elapsed + "s）")
+                Send-SynthWheel
+                Start-Sleep -Seconds 2
+                $lines = Get-OcrLinesSafe
+                continue
+            }
+            Log "step: 滚动后仍无签到卡，按不在活动页处理，重新导航"
+        }
+        elseif ($kind -eq "inspiration" -and $scrolls -lt $maxScrolls) {
+            # 灵感与活动落地页：赚积分任务模块是云端下发 + 懒加载，先滚正文。
+            $scrolls++
+            Log ("step: 灵感页未见赚积分任务，滚正文第 " + $scrolls + "/" + $maxScrolls + " 次（elapsed=" + $elapsed + "s）")
+            Send-SynthWheel
+            Start-Sleep -Seconds 2
+            $lines = Get-OcrLinesSafe
+            continue
+        }
+
+        # 不在活动页：重新导航过去。灵感页也算「不是活动页」——滚完还没任务板块时
+        # 先点「新建对话」回首页、再点左侧入口，强制页面重新挂载（只重复点同一个
+        # 入口不会重载，云端下发的任务模块也就一直不出现）。
+        if ($navTries -ge $maxNav) { break }
+        $entry = Find-NavEntry $lines
+        if ($kind -eq "inspiration" -or -not $entry) {
+            # 注意：不能叫 $home —— PowerShell 里 HOME 是只读自动变量，赋值会直接抛错。
+            $homeHit = Find-WordHit $lines "新建对话"
+            if (-not $homeHit) { $homeHit = Find-Line $lines "新建对话" }
+            if ($homeHit -and $homeHit.x -lt 600) {
+                $navTries++
+                Log ("step: 当前不在活动页（kind=" + $kind + "），点「新建对话」回首页（第 " + $navTries + "/" + $maxNav + " 次）")
+                Click-At ($homeHit.x + [int]($homeHit.w / 2)) ($homeHit.y + [int]($homeHit.h / 2))
+                Start-Sleep -Seconds 3
+                Close-AdOverlays
+                $lines = Get-OcrLinesSafe
+                $entry = Find-NavEntry $lines
+            }
+        }
+        if (-not $entry) { break }
+        if ($DryRun) {
+            Write-Output ("[dryrun] 点开入口: " + $entry.text + " @ " + ($entry.x + [int]($entry.w / 2)) + "," + ($entry.y + [int]($entry.h / 2)))
+        }
+        $navTries++
+        Log ("step: 进入活动页：点左侧入口「" + $entry.text + "」（第 " + $navTries + "/" + $maxNav + " 次，elapsed=" + $elapsed + "s）")
+        Click-At ($entry.x + [int]($entry.w / 2)) ($entry.y + [int]($entry.h / 2))
+        Start-Sleep -Seconds 3
         Close-AdOverlays
         $lines = Get-OcrLinesSafe
-        if ($null -eq $lines) { continue }
-        $elapsed = [int]((Get-Date) - $startedAt).TotalSeconds
-        # 严格匹配：不能用 Contains，首页「每日签到赚积分」这类引导文案会假阳性命中
-        Log ("step: 等签到卡渲染 round=" + $round + " elapsed=" + $elapsed + "s")
-        $anchor = Find-CheckinAnchor $lines
-        if ($anchor) { break }
-
-        # 入口点击没生效（页面纹丝不动）或长时间不出卡片：重试入口。
-        # 只在入口还看得见时点，避免页面已切换后乱点。
-        $entryNow = Find-WordHit $lines "灵感与活动"
-        if (-not $entryNow) { $entryNow = Find-Line $lines "灵感与活动" }
-        $needReopen = $false
-        if (-not $entryRetriedOnce -and (Test-SamePage $beforeSig $lines)) {
-            $entryRetriedOnce = $true
-            $needReopen = $true
-        }
-        elseif ($reopened -lt $reopenAt.Count -and $elapsed -ge $reopenAt[$reopened]) {
-            $reopened++
-            $needReopen = $true
-        }
-        if ($needReopen -and $entryNow) {
-            $reopenTotal++
-            Log ("step: 重新点入口（round=" + $round + "，elapsed=" + $elapsed + "s）")
-            Click-At ($entryNow.x + [int]($entryNow.w / 2)) ($entryNow.y + [int]($entryNow.h / 2)) -SkipSynth -SkipUia
-            Start-Sleep -Seconds 2
-            continue
-        }
-
-        # 已在活动页但卡片还没出来：活动列表是懒加载的，滚一屏再 OCR。
-        $actMarker = Find-Line $lines "近期活动"
-        if (-not $actMarker) { $actMarker = Find-Line $lines "赚积分任务" }
-        if (-not $scrolled -and $actMarker) {
-            $scrolled = $true
-            Log ("step: 活动页已到但签到卡未渲染，PageDown 触发懒加载（elapsed=" + $elapsed + "s）")
-            Send-SynthPageKey 0x22
-            Start-Sleep -Seconds 2
-            continue
-        }
-
-        $loadingLine = $null
-        foreach ($l in $lines) {
-            if ($l.text -match '加载中|正在加载|Loading') { $loadingLine = $l; break }
-        }
-        if ($loadingLine -and $extraWait -lt 45) {
-            $extraWait += 15
-            $deadline = $deadline.AddSeconds(15)
-            Log ("step: 页面仍在加载（" + $loadingLine.text + "），等待续 15s（累计 +" + $extraWait + "s）")
-        }
-        Dump-Ocr $lines ("inspiration-loading-round" + $round)
+        $scrolls = 0
     }
     if (-not $anchor) {
-        $peek = ($lines | Select-Object -First 12 | ForEach-Object { $_.text }) -join "/"
-        Out-Json "pending" ("点击入口后 " + $CardWaitSec + "s（含重试入口 " + $reopenTotal + " 次、滚动=" + $scrolled + "、续等 +" + $extraWait + "s）仍未渲染出「每日签到」，当前页面: " + $peek)
+        $peek = ($lines | Select-Object -First 10 | ForEach-Object { $_.text }) -join "/"
+        $why = ""
+        if (@($lines | Where-Object { $_.text -and $_.text.Contains("云离线") }).Count -gt 0) {
+            $why += "页面显示「云离线」；"
+        }
+        if (@($lines | Where-Object { $_.text -and $_.text.Contains("Gateway") }).Count -gt 0) {
+            $why += "客户端 Gateway 未连接（还在等健康检查）；"
+        }
+        Out-Json "pending" ("未进入活动页（导航 " + $navTries + " 次、滚动 " + $scrolls + " 次；" + $why +
+            "当前页面: " + $peek + "）")
     }
 }
 

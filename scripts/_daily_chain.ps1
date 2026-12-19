@@ -7,7 +7,8 @@
 #                                      UI 组，15s 无输入自动开始（无人值守不弹、不等空闲）
 #   2. credit.py sync --only trae    —— checkin 领取成功时已顺带同步过明细；只有
 #      trae_credit_sync.ps1           dump 不是今天的、且本轮不是 pending/failed 才补开 IDE 窗
-#   3. python credit.py board        —— 只有补拉真的跑过才再刷一次；checkin 末尾已刷过
+#   3. python credit.py board        —— 所有 sync/补采跑完之后无条件重刷一次（收尾 sync
+#                                      可能改余额；checkin 末尾那版是 sync 之前的）
 # （2026-11-19 起 Qoder CN 退出自动签到：签到活动不再发积分，原步骤「sync --only
 #  qodercn / ui_claim_qodercn.ps1 -Usage / 到账自检」一并移除，详见 catalog qodercn notes）
 # 补不补由 logs/checkin_last.json 决定（checkin 每轮都会写本轮各账户状态）。
@@ -93,9 +94,40 @@ while ($null -eq $lockStream) {
 }
 # 子进程（credit checkin）看到这个变量就不再抢锁，否则会自己把自己锁在门外。
 $env:AGENT_CREDIT_LOCK_HELD = "1"
-Set-ChainPhase "checkin" "全量签到开始（UI 组可能先等键鼠空闲）"
+
+# 定向重跑（诊断用）：logs\chain_only.txt 存在时只跑文件里列出的账户，不跑全量。
+# 计划任务的 action 参数是固定的（本机没法给已注册任务追加参数），要以最高权限
+# 单独复测某几家时，把账户 id 逐行写进这个文件再触发任务即可；跑完删掉文件恢复。
+# 特殊值 ac2 = AutoClaw2 自动领取脚本（它不在 credit checkin 的账户表里）。
+$onlyFile = Join-Path $root "logs\chain_only.txt"
+$scopedIds = @()
+if (Test-Path $onlyFile) {
+    try {
+        $scopedIds = @(Get-Content -Encoding UTF8 $onlyFile |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith("#") })
+    } catch { $scopedIds = @() }
+}
+if ($scopedIds.Count -gt 0) {
+    Set-ChainPhase "scoped" ("定向重跑：" + ($scopedIds -join ","))
+} else {
+    Set-ChainPhase "checkin" "全量签到开始（UI 组可能先等键鼠空闲）"
+}
 
 try {
+    if ($scopedIds.Count -gt 0) {
+        foreach ($id in $scopedIds) {
+            Write-Host ("定向重跑 " + $id + " …")
+            if ($id -eq "ac2") {
+                & $py -u "$root\scripts\ac2_autocheckin.py"
+            } else {
+                & $py -u "$root\credit.py" checkin --only $id
+            }
+            Write-Host ("定向重跑 " + $id + " rc=" + $LASTEXITCODE)
+        }
+        return
+    }
+
     & $py -u "$root\credit.py" checkin
 
     # 启动闸门（agent_credit/gate.py）：主人按 N/Esc 就跳过今天会弹窗的后续步骤，
@@ -135,7 +167,6 @@ try {
             }
         } catch { }
     }
-    $fallbackRan = $false
 
     # 主人在用电脑时 checkin 会把 UI 组整组让位（快照里 deferred=true）。
     # 这里最多补两轮：先等键鼠连续空闲，再按账户续跑；主人一直在用就留给下一次
@@ -224,22 +255,32 @@ try {
         # 所以不再按领取结果跳过，统一补开一次 IDE 窗拿新鲜 dump 再对账。
         $traeStatus = if ($statusOf.ContainsKey('trae')) { [string]$statusOf['trae'] } else { 'unknown' }
         Write-Host ("Trae 明细同步失败（本轮 " + $traeStatus + "），补开 IDE 窗拉新鲜 dump 校准余额")
-        $fallbackRan = $true
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\trae_credit_sync.ps1"
         & $py -u "$root\credit.py" sync --only trae
     }
 
-    # 看板：checkin 末尾已经刷过一次（含同样的对账数据）。只有补拉真的跑过、
-    # 数据可能变了，才再刷一次。
-    if ($fallbackRan) { & $py -u "$root\credit.py" board }
+    # 看板移到链路末尾（所有 sync/补采之后）统一刷新，见下方 Set-ChainPhase "board"。
 
     # AutoClaw2（2.0）第二套签到（2026-12-01 新增）：asset-operation 签到在渲染层
     # 启动时自动领取（实验组 C=on_login，autoPopupDate 在 claim settle 后写），
     # 主人当天没开 2.0 就会漏领（11-30 断签实证）。这里冷启动等领取落袋再关掉
     # 自己拉起的实例；2.0 已在跑或主人正在用电脑就让位。只杀自己的 PID 树。
+    # 2026-12-19：以前整条链只调一次，一碰上键鼠门禁（idle<8s）就 deferred_busy
+    # 结束，当天再也没有补跑——12-18 的路径解析修复也因此从未真正执行过。脚本
+    # 内部现在会先等空闲；这里再做同一天内的有限次延迟重试（最多 3 次、间隔 120s）。
     Set-ChainPhase "ac2_checkin" "AutoClaw2 自动签到（冷启动等领取）"
-    & $py -u "$root\scripts\ac2_autocheckin.py"
-    Write-Host ("AutoClaw2 自动签到 rc=" + $LASTEXITCODE)
+    $ac2Day = (Get-Date).Date
+    for ($ac2Try = 1; $ac2Try -le 3; $ac2Try++) {
+        & $py -u "$root\scripts\ac2_autocheckin.py"
+        $ac2Rc = $LASTEXITCODE
+        Write-Host ("AutoClaw2 自动签到 rc=" + $ac2Rc + "（第 " + $ac2Try + "/3 次）")
+        if ($ac2Rc -ne 3) { break }
+        if ((Get-Date).Date -ne $ac2Day) { Write-Host "已跨天，不再重试 AutoClaw2"; break }
+        if ($ac2Try -lt 3) {
+            Set-ChainPhase "ac2_retry" ("AutoClaw2 让位，120s 后第 " + ($ac2Try + 1) + " 次重试")
+            Start-Sleep -Seconds 120
+        }
+    }
 
     # AutoClaw 积分明细（2026-11-10 新增）：checkin 已把客户端杀掉，这里冷启动
     # 采集积分明细页（只读 UI 路线，只点余额数字/获得/加载更多/返回），再对账
@@ -247,11 +288,17 @@ try {
     # 预期行为，不影响退出码；这一步才是真正的登记。
     & $py -u "$root\scripts\autoclaw_credits_ui_capture2.py"
     if ($LASTEXITCODE -eq 0) {
-        $fallbackRan = $true
         & $py -u "$root\credit.py" sync --only autoclaw
     } else {
         Write-Host ("AutoClaw 积分明细采集失败（rc=" + $LASTEXITCODE + "），本轮不登记")
     }
+
+    # 看板必须放在所有 sync/补采之后：checkin 末尾刷的那一版是「收尾 sync」之前的。
+    # 12-19 00:09:04 看板生成之后，sync --only trae 才把 Trae 从 3,668 校正到 2,945，
+    # 看板没再刷、合计虚高 723。sync 成功也可能改余额（不止补拉失败那条路），
+    # 所以不再按「补拉跑没跑过」判断，无条件重生成一次。
+    Set-ChainPhase "board" "收尾刷新积分看板"
+    & $py -u "$root\credit.py" board
 } finally {
     Set-ChainPhase "done" ("本轮链路结束，耗时 " + [int]((Get-Date) - $chainStart).TotalSeconds + "s")
     if ($lockStream) {

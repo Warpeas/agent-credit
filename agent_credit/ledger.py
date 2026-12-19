@@ -341,6 +341,18 @@ def sync_grants(
     before = remaining(data, account_id, on)
     for entry in st["entries"]:
         entry["remaining"] = 0
+    # 同值去重（2026-12-19）：上一轮被清零的 sync 条目如果与本次服务端条目同额、
+    # 同日、同到期日，直接复用（写回 remaining），不再追加一条同值记录。
+    # 不这么做时，Trae 每跑一次 sync 就多留一条「2,927 / remaining=0」的噪音
+    # （它先清零再按服务端重建，一天内的值不变）。没被复用的旧 sync 条目在结尾
+    # 一并移除——sync 条目是服务端镜像快照，不需要逐轮留痕。
+    pool: dict[tuple[int, str, str | None], list[dict[str, Any]]] = {}
+    for entry in st["entries"]:
+        if entry.get("source") != "sync":
+            continue
+        key = (int(entry.get("amount") or 0), str(entry.get("granted_at") or ""),
+               entry.get("expires_at"))
+        pool.setdefault(key, []).append(entry)
     written = 0
     for g in grants:
         if not isinstance(g, dict):
@@ -357,6 +369,14 @@ def sync_grants(
                 parse_date(expires)
             except ValueError:
                 expires = None  # 服务端给了怪日期：不写过期，好过写错
+        reused = pool.get((value, granted_on.isoformat(), expires))
+        if reused:
+            entry = reused.pop()
+            entry["remaining"] = value
+            if "status" in entry:
+                entry["status"] = "active"
+            written += 1
+            continue
         st["entries"].append({
             "id": f"{account_id}-{granted_on.isoformat()}-sync-{uuid.uuid4().hex[:6]}",
             "amount": value,
@@ -366,6 +386,9 @@ def sync_grants(
             "source": "sync",
         })
         written += 1
+    leftovers = {id(e) for items in pool.values() for e in items}
+    if leftovers:
+        st["entries"] = [e for e in st["entries"] if id(e) not in leftovers]
     return {"before": before, "after": remaining(data, account_id, on), "entries": written}
 
 

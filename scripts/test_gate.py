@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from agent_credit import gate  # noqa: E402
+from agent_credit import gate, plan  # noqa: E402
 
 tmp = Path(tempfile.mkdtemp(prefix="agent-credit-gate-"))
 gate.LOG_DIR = tmp
@@ -136,6 +136,9 @@ due_ui_ids = {
     if a["id"] in checkin.UI_IDLE_ACCOUNTS
     and a.get("claim_policy") not in ("never_auto", "monthly")
     and a.get("claim_mode") != "never"
+    # checkin-plan.yaml 当天停用的账户（如 AutoClaw 手工观察期）按 skipped 走，
+    # 不参与「按 N 后整组 pending / 按 Y 后整组 ok」的断言。
+    and not plan.blocked_reason(a["id"])
 }
 ui_results = [r for r in results if r.account_id in due_ui_ids]
 check("N：UI 组全部 pending", {r.status for r in ui_results}, {"pending"})

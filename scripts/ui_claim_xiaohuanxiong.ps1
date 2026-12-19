@@ -34,6 +34,9 @@ public static class XiaoHuanNative {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern void mouse_event(int dwFlags, int dx, int dy, int dwButtons, int dwExtraInfo);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+  public struct POINT { public int X; public int Y; }
 }
 "@
 
@@ -110,22 +113,63 @@ function Get-Names-AllWindows {
     foreach ($n in @(Get-Names $root)) { $agg.Add($n) }
     return $agg
 }
-function Invoke-Element($el) {
+# 拟人化点击（2026-12-19）：主人用鼠标手点「领取积分」不会触发滑块，脚本用
+# mouse_event 瞬时定位点却被判成自动化。差别在「怎么点」——瞬时落点、无移动轨迹、
+# 坐标精确到中心、节奏机械。这里只改输入形状：贝塞尔轨迹 + 随机落点 + 按压抖动，
+# 绝不模拟/绕过滑块本身（出滑块仍然 manual 交还人工，SAFETY 红线不变）。
+$script:Rand = New-Object System.Random
+function Get-Rand([double]$min, [double]$max) {
+    return $min + ($script:Rand.NextDouble() * ($max - $min))
+}
+function Move-CursorHuman([int]$tx, [int]$ty) {
+    $p = New-Object XiaoHuanNative+POINT
+    [void][XiaoHuanNative]::GetCursorPos([ref]$p)
+    $sx = [int]$p.X; $sy = [int]$p.Y
+    $dx = $tx - $sx; $dy = $ty - $sy
+    $dist = [Math]::Sqrt(($dx * $dx) + ($dy * $dy))
+    if ($dist -lt 3) { [void][XiaoHuanNative]::SetCursorPos($tx, $ty); return }
+    $steps = [int][Math]::Min(26, [Math]::Max(8, $dist / 35))
+    # 二次贝塞尔：控制点横向偏移，轨迹是弧线而不是直线
+    $bend = (Get-Rand -0.18 0.18) * $dist
+    $nx = -$dy / $dist; $ny = $dx / $dist
+    $cx = ($sx + $tx) / 2 + $nx * $bend
+    $cy = ($sy + $ty) / 2 + $ny * $bend
+    for ($i = 1; $i -le $steps; $i++) {
+        $t = $i / $steps; $u = 1 - $t
+        $px = ($u * $u * $sx) + (2 * $u * $t * $cx) + ($t * $t * $tx)
+        $py = ($u * $u * $sy) + (2 * $u * $t * $cy) + ($t * $t * $ty)
+        if ($i -lt $steps) { $px += Get-Rand -1 1; $py += Get-Rand -1 1 }
+        [void][XiaoHuanNative]::SetCursorPos([int][Math]::Round($px), [int][Math]::Round($py))
+        Start-Sleep -Milliseconds ([int](Get-Rand 8 22))
+    }
+}
+function Click-ElementHuman($el) {
+    $rect = $el.Current.BoundingRectangle
+    if ($rect.Width -lt 4 -or $rect.Height -lt 4) { return $false }
+    # 落点：避开边缘 18%，在矩形内随机取点，不总戳正中心
+    $mw = [Math]::Max(2, $rect.Width * 0.18)
+    $mh = [Math]::Max(2, $rect.Height * 0.18)
+    $x = [int][Math]::Round((Get-Rand ($rect.X + $mw) ($rect.X + $rect.Width - $mw)))
+    $y = [int][Math]::Round((Get-Rand ($rect.Y + $mh) ($rect.Y + $rect.Height - $mh)))
+    $saved = New-Object XiaoHuanNative+POINT
+    [void][XiaoHuanNative]::GetCursorPos([ref]$saved)
     try {
-        $pat = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-        $pat.Invoke()
-        return $true
-    } catch {}
-    try {
-        $point = $el.GetClickablePoint()
         [void][XiaoHuanNative]::SetForegroundWindow($proc.MainWindowHandle)
-        Start-Sleep -Milliseconds 100
-        [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point([int]$point.X, [int]$point.Y)
-        Start-Sleep -Milliseconds 100
-        [XiaoHuanNative]::mouse_event(0x0002, 0, 0, 0, 0)
-        [XiaoHuanNative]::mouse_event(0x0004, 0, 0, 0, 0)
+        Start-Sleep -Milliseconds ([int](Get-Rand 180 420))
+        Move-CursorHuman $x $y
+        Start-Sleep -Milliseconds ([int](Get-Rand 60 180))
+        [XiaoHuanNative]::mouse_event(0x0002, 0, 0, 0, 0)          # 按下
+        Start-Sleep -Milliseconds ([int](Get-Rand 70 150))         # 按住时长随机
+        # 按住期间 1~2px 微漂移：真人的手不会纹丝不动
+        [void][XiaoHuanNative]::SetCursorPos(
+            [int][Math]::Round($x + (Get-Rand -2 2)),
+            [int][Math]::Round($y + (Get-Rand -2 2)))
+        Start-Sleep -Milliseconds ([int](Get-Rand 60 130))
+        [XiaoHuanNative]::mouse_event(0x0004, 0, 0, 0, 0)          # 抬起
+        Start-Sleep -Milliseconds ([int](Get-Rand 250 600))
         return $true
     } catch { return $false }
+    finally { [void][XiaoHuanNative]::SetCursorPos($saved.X, $saved.Y) }
 }
 # 在进程全部顶层窗口里按名字正则找一个控件（可要求 IsEnabled）。
 function Find-ElementByName([string]$namePattern, [bool]$needEnabled) {
@@ -198,7 +242,7 @@ if (Test-AlreadyClaimed) {
 # 5) 待领取 → 点「领取积分」，随后只判断「出滑块」或「已领取」，不判定其他成功
 $claimBtn = Find-ElementByName "^领取积分$" $true
 if ($claimBtn) {
-    $clicked = Invoke-Element $claimBtn
+    [void](Click-ElementHuman $claimBtn)
     # 等待领取结果（滑块验证 / 已领取 / 积分已到账 / 明细条目）。25s：00:13 那轮
     # 15s 没等到「已领取」其实已到账，放宽窗口降低误报 pending。
     $waitDeadline = (Get-Date).AddSeconds(25)

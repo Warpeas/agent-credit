@@ -12,6 +12,14 @@ token 不进命令行、不进日志、不进输出（打印时一律 <redacted>
     python vendor/minimax-auto-signin/signin.py status   # 只读查询，不领取
     python vendor/minimax-auto-signin/signin.py auto     # 查询后按需领取
 退出码：0 成功/已签；2 未领取（需人工）；1 失败
+
+2026-12-19 修订「回执成功但不到账」：
+    桌面端 claim 带一整套身份参数 + 三个签名头（client=desktop / uuid /
+    device_id / user_id=realUserID / unix / timezone_offset / is_desktop /
+    desktop_version，x-timestamp、x-signature、yy），缺了它们服务端会给回执
+    但静默丢弃。现在 auto 的 claim 按桌面端方式签名发送；若明细复核仍是
+    missing，再自动调用 scripts/ui_claim_minimax_uia.ps1（UIA 直接 Invoke
+    界面「签到得 400」，不抢前台/不动鼠标），并用 /credit/details 复核后入账。
 """
 from __future__ import annotations
 
@@ -19,12 +27,14 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from hashlib import md5
 from pathlib import Path
 
 HOST = "https://agent.minimax.cn"
@@ -61,6 +71,19 @@ DETAILS_PATH = "/minimax-cloud/api/v1/credit/details"
 TIMEOUT = 30
 # 回执与发放明细的核对结果落盘（覆盖式，只留最近一次）
 CHECK_LOG = Path(__file__).resolve().parents[2] / "logs" / "minimax_claim_check.json"
+
+# 2026-12-19：桌面客户端每个请求都带一组参数 + 三个签名头（app.asar 逆向）：
+#   params: client=desktop、uuid、device_id、user_id=realUserID、unix、
+#           timezone_offset、is_desktop、desktop_version…
+#   header: x-timestamp、x-signature = md5(ts + SECRET + body)、
+#           yy = md5(encodeURIComponent(path?params) + "_" + body + md5(ms) + "ooui")
+# 缺这些时 claim 会「回执成功但服务端静默丢弃」——同一天再点客户端却正常到账，
+# 所以 claim 必须按桌面端方式发。身份信息只读本机配置/明文 localStorage。
+SECRET = "I*7Cf%WZ#S&%1RlZJ&C2"
+APP_DATA = Path(os.environ.get("APPDATA", "")) / "MiniMax"
+# UI 兜底：UIA 直接 Invoke 界面按钮（不抢前台、不动鼠标），优先于 OCR 版。
+UIA_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ui_claim_minimax_uia.ps1"
+UIA_RESULT = Path(__file__).resolve().parents[2] / "logs" / "minimax_uia_claim.json"
 
 # 数据模型（本机 app.asar 逆向，见 research/answers/minimax.md）：
 #   SigninDayStatus 1=Upcoming 2=Claimable 3=Claimed 4=Disabled
@@ -176,6 +199,147 @@ def mask(text: str) -> str:
     if token:
         out = out.replace(token, "<redacted>")
     return out[:600]
+
+
+def _desktop_profile() -> dict:
+    """桌面端请求要用的身份/版本（只读本机明文配置，不碰 token）。"""
+    real_user_id = ""
+    device_id = ""
+    try:
+        cfg = json.loads((APP_DATA / "minimax-agent-cn-config.json").read_text(encoding="utf-8"))
+        shared = cfg.get("sharedUser") or {}
+        real_user_id = str(shared.get("realUserID") or "")
+        device_id = str(shared.get("deviceID") or "")
+    except (OSError, ValueError):
+        pass
+    uuid = ""
+    ldb = APP_DATA / "Local Storage" / "leveldb"
+    if ldb.is_dir():
+        files = sorted((f for f in ldb.iterdir() if f.suffix in (".log", ".ldb")),
+                       key=lambda f: f.stat().st_mtime, reverse=True)
+        for f in files:
+            try:
+                raw = f.read_bytes()
+            except OSError:
+                continue
+            i = raw.find(b"UNIQUE_USER_ID")
+            if i < 0:
+                continue
+            tail = raw[i + len("UNIQUE_USER_ID"):i + 200].decode("utf-8", "ignore")
+            m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tail)
+            if m:
+                uuid = m.group(0)
+                break
+    version = "3.1.24"
+    try:
+        st = json.loads((APP_DATA / "hot-update" / "state.json").read_text(encoding="utf-8"))
+        version = str(st.get("appVersion") or version)
+    except (OSError, ValueError):
+        pass
+    return {"uuid": uuid, "device_id": device_id,
+            "real_user_id": real_user_id, "version": version}
+
+
+def _desktop_params(profile: dict) -> dict:
+    """按 app.asar 里的 key 顺序构造 query 参数（client 由拦截器最后追加）。"""
+    ms = int(time.time() * 1000)
+    params = {
+        "device_platform": "web",
+        "biz_id": 3,
+        "app_id": "3001",
+        "version_code": "22201",
+        "unix": ms,
+        "timezone_offset": int(-time.timezone / 60),
+        "is_desktop": 1,
+        "desktop_version": profile.get("version") or "",
+        "sys_language": "zh",
+        "lang": "zh",
+        "uuid": profile.get("uuid") or "",
+        "device_id": profile.get("device_id") or "",
+        "os_name": "Windows",
+        "browser_name": "Chrome",
+        "cpu_core_num": os.cpu_count() or 8,
+        "browser_language": "zh-CN",
+        "browser_platform": "Win32",
+        "user_id": profile.get("real_user_id") or "",
+        "screen_width": 1920,
+        "screen_height": 1080,
+    }
+    params["client"] = "desktop"
+    return params
+
+
+def _sign_headers(path: str, params: dict, body_str: str) -> dict:
+    ms = int(time.time() * 1000)
+    ts = ms // 1000
+    time_ms = ts * 1000
+    x_sig = md5(f"{ts}{SECRET}{body_str}".encode()).hexdigest()
+    full = path + "?" + urllib.parse.urlencode(params)
+    yy_src = (f"{urllib.parse.quote(full, safe='')}_{body_str}"
+              f"{md5(str(time_ms).encode()).hexdigest()}ooui")
+    return {"x-timestamp": str(ts),
+            "x-signature": x_sig,
+            "yy": md5(yy_src.encode()).hexdigest()}
+
+
+def _signed_claim(body: dict) -> tuple[int, str]:
+    """按桌面端方式 POST /signin/claim（参数 + 签名头 + JSON body）。"""
+    token, token_type = refresh_token()
+    if not token:
+        token, token_type, _ = load_token()
+    profile = _desktop_profile()
+    body_str = json.dumps(body)
+    params = _desktop_params(profile)
+    headers = {
+        "Authorization": f"{token_type} {token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "mcode-auto-signin/1.0",
+        **_sign_headers(CLAIM_PATH, params, body_str),
+    }
+    url = HOST + CLAIM_PATH + "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, data=body_str.encode("utf-8"),
+                                 method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001
+        return -1, str(e)
+
+
+def _ui_fallback() -> tuple[bool, str]:
+    """API 回执成功但明细没出现时，用 UIA 点一次真实界面按钮。
+
+    返回 (是否已签, 说明)。UI 报 already 也仍然要由调用方用明细复核，
+    避免「卡片不在首页」被误当成已签。
+    """
+    if not UIA_SCRIPT.is_file():
+        return False, f"缺少 {UIA_SCRIPT.name}"
+    try:
+        UIA_RESULT.unlink()
+    except OSError:
+        pass
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+           "-File", str(UIA_SCRIPT), "-OutFile", str(UIA_RESULT)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=90)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, f"UI 兜底执行失败：{exc}"
+    tail = ""
+    try:
+        lines = (proc.stdout or b"").decode("utf-8", "ignore").strip().splitlines()
+        tail = lines[-1][:200] if lines else ""
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        payload = json.loads(UIA_RESULT.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, f"UI 兜底没有回执（rc={proc.returncode}）{tail}"
+    status = str(payload.get("status") or "")
+    detail = str(payload.get("detail") or "")
+    return status in ("claimed", "already"), f"{status}：{detail}"
 
 
 def cmd_status() -> int:
@@ -434,8 +598,16 @@ def cmd_auto() -> int:
         return 0
 
     payload_body = {"timezone_id": TZ}
-    c2, b2 = call(CLAIM_PATH, method="POST", body=payload_body)
-    print(f"[claim] HTTP {c2}")
+    profile = _desktop_profile()
+    if profile.get("uuid") and profile.get("real_user_id"):
+        c2, b2 = _signed_claim(payload_body)
+        print(f"[claim] HTTP {c2} (desktop signed; uuid=ok "
+              f"device=ok ver={profile.get('version')})")
+    else:
+        # 本机读不到桌面身份时退回最小请求：服务端仍可能回执，但不会落账，
+        # 只用来避免脚本直接崩；正常路径必须走签名请求。
+        c2, b2 = call(CLAIM_PATH, method="POST", body=payload_body)
+        print(f"[claim] HTTP {c2} (fallback minimal; desktop profile incomplete)")
     print(mask(b2))
     if c2 == 200:
         b2j = {}
@@ -468,8 +640,17 @@ def cmd_auto() -> int:
         if verdict == "missing":
             latest = info.get("latest") or "无"
             print("[unconfirmed] 回执成功但服务端发放明细未出现今日条目"
-                  f"（回执 +{receipt or '?'}，最近一笔发放日 {latest}）；"
-                  "不按成功入账，等下一轮/次日对账复核")
+                  f"（回执 +{receipt or '?'}，最近一笔发放日 {latest}）；改走 UI 兜底")
+            ui_ok, ui_detail = _ui_fallback()
+            print(f"[ui_fallback] {ui_detail}")
+            if ui_ok:
+                verdict2, info2 = verify_claim(receipt)
+                _record_check("ui_" + verdict2, info2)
+                if verdict2 in ("verified", "mismatch") and info2.get("detail_amount"):
+                    print(f"[granted] {info2['detail_amount']}")
+                    print("[ok] 签到成功（UI 兜底）")
+                    return 0
+                print("[unconfirmed] UI 兜底报告已签，但发放明细仍无今日条目；不按成功入账")
             return 0
         if verdict == "mismatch":
             print(f"[amount_mismatch] receipt={receipt} detail={info['detail_amount']}")

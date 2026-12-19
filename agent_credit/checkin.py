@@ -355,10 +355,20 @@ def checkin(
                 mismatch = _marker_line(out, "[amount_mismatch]")
                 if mismatch:
                     detail = f"{detail}；{mismatch}"
+                already = _external_already(out)
+                if already and _ledger_mirrors_today(data, acc["id"], on):
+                    # 服务端当日明细已由对账镜像进台账：只补连签，不再记一笔。
+                    streak = ledger.mark_claimed(data, acc["id"], on)
+                    results.append(CheckinResult(
+                        acc["id"], acc["name"], "ok",
+                        f"{detail}；台账已有服务端当日明细，未重复入账；连签 {streak}"))
+                    trace.note(f"{acc['name']} 已确认到账且台账已有同步镜像，未重复入账",
+                               label=tag)
+                    continue
                 results.append(_grant_success(
                     acc, data, on, detail,
                     override=_parse_granted(out),
-                    already=_external_already(out)))
+                    already=already))
                 continue
             if "未配置 command" in detail or "外部命令已跳过" in detail:
                 if mode != "ui":

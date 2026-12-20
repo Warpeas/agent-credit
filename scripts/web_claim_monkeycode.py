@@ -81,14 +81,27 @@ def close_subscribe_popup(page) -> bool:
     return False
 
 
+def parse_points(body: str) -> int | None:
+    """从页面正文里取「基础会员 N」的积分数字。
+
+    2026-12-21：余额上到四位数后页面显示 `2,977` / `3,077`，旧正则 `(\\d+)`
+    只吃到逗号前的 `2`/`3`，于是「签到后 +100」被算成 +1、台账少记 99 分。
+    现在整段带千分位的数字都吃进来，落库前去掉逗号。
+    """
+    m = re.search(r"基础会员\s*\n?\s*([\d,]+)", body)
+    if not m:
+        return None
+    digits = m.group(1).replace(",", "")
+    return int(digits) if digits.isdigit() else None
+
+
 def read_points(page) -> int | None:
-    """读侧栏账户卡积分数字（'Yina 基础会员 277'）。"""
+    """读侧栏账户卡积分数字（'Yina 基础会员 2,977'）。"""
     try:
         body = page.inner_text("body", timeout=8000)
     except Exception:
         return None
-    m = re.search(r"基础会员\s*\n?\s*(\d+)", body)
-    return int(m.group(1)) if m else None
+    return parse_points(body)
 
 
 def main() -> int:

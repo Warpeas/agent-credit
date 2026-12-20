@@ -23,7 +23,9 @@ param(
     # 方案甲（2026-10-21 拍板）：签到全程把窗口停到屏外——识别走 PrintWindow
     # （对屏外窗口有效），点击分三级：合成消息 → UIA Invoke → 移回屏内真实点击
     # （光标保存/恢复，暴露面 ~100ms）。传 -Offscreen:$false 退回旧行为。
-    [bool]$Offscreen = $true,
+    # ⚠️ 2026-12-20 默认关闭屏外停放：收尾在「原窗口是最大化」时只调 SW_MAXIMIZE，
+    # 窗口会留在 -1896,0 屏外（主人看不到）。默认改 false，需要时显式 -Offscreen 1。
+    [bool]$Offscreen = $false,
     # 前台模式：计划任务参数里传 -Offscreen 0 易踩解析坑，改用无值开关。
     [switch]$Foreground,
     # 前台补签的空闲闸门：用户仍在用电脑就等待，超时仍活跃则放弃本次补签，
@@ -177,8 +179,23 @@ function Restore-OriginalRect {
     if ($hwnd -eq [IntPtr]::Zero) { return }
     try {
         if ($script:WasZoomed) {
+            # 2026-12-20 修复：窗口可能还停在屏外停放位，只调 SW_MAXIMIZE 不会把它带回主屏
+            # （实测收尾日志写「maximized」，窗口却仍在 -1896,0，主人完全看不到）。
+            # 先把左上角挪回原 rect（可见区）再最大化，最后断言一次坐标。
+            $zr = $script:OriginalRect
+            [Cap32]::SetWindowPos($hwnd, [IntPtr]::Zero, $zr.Left, $zr.Top,
+                ($zr.Right - $zr.Left), ($zr.Bottom - $zr.Top), 0x0014) | Out-Null
+            Start-Sleep -Milliseconds 150
             [Cap32]::ShowWindow($hwnd, 3) | Out-Null   # SW_MAXIMIZE
-            Log "restore-rect: maximized (was zoomed)"
+            Start-Sleep -Milliseconds 250
+            $chkZ = New-Object Cap32+RECT
+            [Cap32]::GetWindowRect($hwnd, [ref]$chkZ) | Out-Null
+            Log ("restore-rect: maximized (was zoomed) now " + $chkZ.Left + "," + $chkZ.Top +
+                " " + ($chkZ.Right - $chkZ.Left) + "x" + ($chkZ.Bottom - $chkZ.Top))
+            if ($chkZ.Left -lt 0 -or $chkZ.Top -lt 0) {
+                [Cap32]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 0, 0, 0x0015) | Out-Null
+                Log "restore-rect: 仍在屏外，已把左上角钉回 0,0"
+            }
             return
         }
         # 候选处理中可能被小窗 UIA「最大化」按钮改变状态。原窗不是最大化时，

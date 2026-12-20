@@ -46,8 +46,39 @@ public static class XiaoHuanNative {
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
   public struct POINT { public int X; public int Y; }
   public delegate bool EnumProc(IntPtr h, IntPtr lp);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+// 2026-12-21：点击改走真实 SendInput（真实输入队列），不再用 mouse_event 的消息式注入。
+// 小浣熊把「坐标点击/Invoke」识别成自动化并弹滑块，人用鼠标点则不弹——差别在输入形状，
+// 所以这里把移动做成绝对坐标 SendInput + 轨迹/抖动/停顿；滑块本身一律交人工。
+public static class HumanInput {
+  [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
+    public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+  }
+  [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public MOUSEINPUT mi; }
+  [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int cb);
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int idx);
+  const uint MOVE = 0x0001, ABS = 0x8000, DOWN = 0x0002, UP = 0x0004;
+  static void Send(uint flags, int dx, int dy) {
+    var inp = new INPUT[1];
+    inp[0].type = 0;
+    inp[0].mi.dx = dx; inp[0].mi.dy = dy; inp[0].mi.dwFlags = flags;
+    inp[0].mi.time = 0; inp[0].mi.dwExtraInfo = IntPtr.Zero;
+    SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+  }
+  public static void MoveTo(int x, int y) {
+    int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+    if (w < 2 || h < 2) { return; }
+    int ax = (int)Math.Round(x * 65535.0 / (w - 1));
+    int ay = (int)Math.Round(y * 65535.0 / (h - 1));
+    Send(MOVE | ABS, ax, ay);
+  }
+  public static void LeftDown() { Send(DOWN, 0, 0); }
+  public static void LeftUp() { Send(UP, 0, 0); }
 }
 "@
+# UIA 返回的矩形是物理像素；先声明 DPI 感知，SendInput 的绝对坐标换算才和它一致。
+[void][XiaoHuanNative]::SetProcessDPIAware()
 
 function Save-Result([string]$status, [string]$detail) {
     $payload = @{ status = $status; detail = $detail } | ConvertTo-Json -Compress
@@ -195,21 +226,30 @@ function Move-CursorHuman([int]$tx, [int]$ty) {
     $sx = [int]$p.X; $sy = [int]$p.Y
     $dx = $tx - $sx; $dy = $ty - $sy
     $dist = [Math]::Sqrt(($dx * $dx) + ($dy * $dy))
-    if ($dist -lt 3) { [void][XiaoHuanNative]::SetCursorPos($tx, $ty); return }
-    $steps = [int][Math]::Min(26, [Math]::Max(8, $dist / 35))
+    if ($dist -lt 3) { [HumanInput]::MoveTo($tx, $ty); return }
+    $steps = [int][Math]::Min(30, [Math]::Max(10, $dist / 28))
     # 二次贝塞尔：控制点横向偏移，轨迹是弧线而不是直线
-    $bend = (Get-Rand -0.18 0.18) * $dist
+    $bend = (Get-Rand -0.2 0.2) * $dist
     $nx = -$dy / $dist; $ny = $dx / $dist
     $cx = ($sx + $tx) / 2 + $nx * $bend
     $cy = ($sy + $ty) / 2 + $ny * $bend
     for ($i = 1; $i -le $steps; $i++) {
-        $t = $i / $steps; $u = 1 - $t
-        $px = ($u * $u * $sx) + (2 * $u * $t * $cx) + ($t * $t * $tx)
-        $py = ($u * $u * $sy) + (2 * $u * $t * $cy) + ($t * $t * $ty)
-        if ($i -lt $steps) { $px += Get-Rand -1 1; $py += Get-Rand -1 1 }
-        [void][XiaoHuanNative]::SetCursorPos([int][Math]::Round($px), [int][Math]::Round($py))
-        Start-Sleep -Milliseconds ([int](Get-Rand 8 22))
+        $t = $i / $steps
+        # 缓入缓出（真人起手慢、中段快、收尾慢）
+        $e = $t * $t * (3 - 2 * $t)
+        $u = 1 - $e
+        $px = ($u * $u * $sx) + (2 * $u * $e * $cx) + ($e * $e * $tx)
+        $py = ($u * $u * $sy) + (2 * $u * $e * $cy) + ($e * $e * $ty)
+        if ($i -lt $steps) { $px += Get-Rand -1.2 1.2; $py += Get-Rand -1.2 1.2 }
+        [HumanInput]::MoveTo([int][Math]::Round($px), [int][Math]::Round($py))
+        Start-Sleep -Milliseconds ([int](Get-Rand 8 24))
+        # 中段随机微停顿：手不是匀速的
+        if ($i -gt 2 -and $i -lt ($steps - 2) -and (Get-Rand 0 1) -lt 0.18) {
+            Start-Sleep -Milliseconds ([int](Get-Rand 40 130))
+        }
     }
+    # 落点后自然停顿，避免「刚到就按」
+    Start-Sleep -Milliseconds ([int](Get-Rand 120 320))
 }
 function Click-ElementHuman($el) {
     $rect = $el.Current.BoundingRectangle
@@ -236,18 +276,19 @@ function Click-ElementHuman($el) {
                 return $false
             }
         }
-        [XiaoHuanNative]::mouse_event(0x0002, 0, 0, 0, 0)          # 按下
-        Start-Sleep -Milliseconds ([int](Get-Rand 70 150))         # 按住时长随机
+        [HumanInput]::LeftDown()
+        Start-Sleep -Milliseconds ([int](Get-Rand 90 190))         # 按住时长随机
         # 按住期间 1~2px 微漂移：真人的手不会纹丝不动
-        [void][XiaoHuanNative]::SetCursorPos(
+        [HumanInput]::MoveTo(
             [int][Math]::Round($x + (Get-Rand -2 2)),
             [int][Math]::Round($y + (Get-Rand -2 2)))
-        Start-Sleep -Milliseconds ([int](Get-Rand 60 130))
-        [XiaoHuanNative]::mouse_event(0x0004, 0, 0, 0, 0)          # 抬起
-        Start-Sleep -Milliseconds ([int](Get-Rand 250 600))
+        Start-Sleep -Milliseconds ([int](Get-Rand 70 150))
+        [HumanInput]::LeftUp()
+        # 点完自然停留一下再看界面，不要立刻抽走鼠标
+        Start-Sleep -Milliseconds ([int](Get-Rand 400 900))
         return $true
     } catch { return $false }
-    finally { [void][XiaoHuanNative]::SetCursorPos($saved.X, $saved.Y) }
+    finally { [HumanInput]::MoveTo($saved.X, $saved.Y) }
 }
 # 在进程全部顶层窗口里按名字正则找一个控件（可要求 IsEnabled）。
 function Find-ElementByName([string]$namePattern, [bool]$needEnabled) {
@@ -321,16 +362,18 @@ if (Test-AlreadyClaimed) {
 #    随后只判断「出滑块」或「已领取」，不判定其他成功
 $claimBtn = Find-ElementByName $ClaimPattern $true
 if ($claimBtn) {
-    $how = "UIA InvokePattern"
-    if (Invoke-Element $claimBtn) {
-        Write-Output "#claim: UIA 按控件名触发成功"
-        Start-Sleep -Milliseconds 800
-    } else {
-        $how = "拟人坐标点击"
-        Write-Output "#claim: UIA 触发失败，退回拟人坐标点击"
-        if (-not (Click-ElementHuman $claimBtn)) {
-            Save-Result "pending" ("找到「领取积分」按钮，但落点不在客户端最上层（同进程校验失败）；为避免在别的窗口上盲点，本次未点击，请人工确认领取状态")
+    # 2026-12-21：先用 UIA 按控件名**定位**，再用真实 SendInput 拟人点击。
+    # InvokePattern 会被小浣熊判成自动化并弹滑块（人用鼠标点则不弹），所以只在
+    # 拿不到可用坐标（矩形太小）或落点被遮挡时才退回 Invoke。
+    $how = "UIA 定位 + 拟人点击"
+    if (-not (Click-ElementHuman $claimBtn)) {
+        Write-Output "#claim: 坐标不可用或被遮挡，退回 UIA InvokePattern"
+        if (-not (Invoke-Element $claimBtn)) {
+            Save-Result "pending" ("找到「领取积分」按钮，但落点不在客户端最上层且 Invoke 也失败；为避免盲点本次未点击，请人工确认领取状态")
         }
+        $how = "UIA InvokePattern（无可用坐标）"
+    } else {
+        Start-Sleep -Milliseconds ([int](Get-Rand 900 1600))
     }
     # 等待领取结果（滑块验证 / 已领取 / 积分已到账 / 明细条目）。25s：00:13 那轮
     # 15s 没等到「已领取」其实已到账，放宽窗口降低误报 pending。

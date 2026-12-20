@@ -29,6 +29,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -93,12 +94,30 @@ def _occurred_iso(text: str) -> str | None:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
-def load_capture(fresh_only: bool = True) -> dict:
+class _BusyOwner(SystemExit):
+    """主人在用电脑、采集主动让位（busy_owner）。
+
+    继承 SystemExit 是为了「未被专门处理时」表现和以前一致（打印提示后退出），
+    但 ensure_fresh_capture 会先捕获它，做「等一会重试一次 → 降级 unknown」。
+    """
+
+
+BUSY_OWNER_RETRY_SEC = 10
+
+
+def load_capture(fresh_only: bool = True, allow_busy: bool = False) -> dict:
     if not CAPTURE.exists():
         raise SystemExit(f"capture not found: {CAPTURE}（先跑 scripts/autoclaw_credits_ui_capture2.py）")
     data = json.loads(CAPTURE.read_text(encoding="utf-8"))
-    if data.get("status") != "ok":
-        raise SystemExit(f"capture status={data.get('status')!r}, not usable")
+    status = data.get("status")
+    if status == "busy_owner":
+        if allow_busy:
+            # 2026-12-21：没采到 ≠ 签到失败。降级成 unknown，别再判 pending。
+            return {"status": "unknown", "reason": "busy_owner",
+                    "captured_at": data.get("captured_at"), "frames": []}
+        raise _BusyOwner(f"capture status='busy_owner', not usable")
+    if status != "ok":
+        raise SystemExit(f"capture status={status!r}, not usable")
     if fresh_only:
         day_key = datetime.strptime(data["captured_at"][:10], "%Y-%m-%d").date()
         if day_key != date.today():
@@ -109,6 +128,14 @@ def load_capture(fresh_only: bool = True) -> dict:
 def ensure_fresh_capture(run_capture: bool) -> dict:
     try:
         return load_capture(fresh_only=True)
+    except _BusyOwner:
+        # 2026-12-21：主人在操作时采集会让位，等 10s 再试一次；
+        # 仍然是 busy_owner 就返回 unknown（不当成失败/待办）。
+        time.sleep(BUSY_OWNER_RETRY_SEC)
+        try:
+            return load_capture(fresh_only=True)
+        except _BusyOwner:
+            return load_capture(fresh_only=True, allow_busy=True)
     except SystemExit:
         if not run_capture:
             raise
@@ -306,6 +333,12 @@ def fifo_remaining(entries: list[dict], balance: int) -> list[dict]:
 
 
 def build_payload(data: dict, balance_override: int | None = None) -> dict:
+    if data.get("status") == "unknown":
+        # 2026-12-21：busy_owner 降级路径。显式给 unknown，上层别当成「签到失败/pending」。
+        return {"account": ACCOUNT, "status": "unknown", "unknown": True,
+                "reason": data.get("reason") or "unknown",
+                "captured_at": data.get("captured_at"),
+                "total": None, "balance_at_capture": None, "grants": []}
     frames = data.get("frames", [])
     entries, warnings = parse_entries(frames)
     balance = balance_override if balance_override is not None else parse_balance(frames)

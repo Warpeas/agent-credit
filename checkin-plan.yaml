@@ -33,6 +33,9 @@ accounts:
     # 2026-12-19：claim 刚补桌面参数与签名，外部命令失败（非空转）时多试一次。
     retry: 1
   - id: autoclaw
-    disabled_from: "2026-12-19"
-    disabled_to: "2026-12-20"
-    reason: "主人要求 2026-12-19~12-20 手工观察，停用 AutoClaw（1.0 与 2.0，不拉起客户端）"
+    # 2026-12-21：1.20.0 的活动页已经没有签到入口（连续两轮「导航 0 次、滚动 0 次」），
+    # 继续留在必签清单只会每天产一条假 pending。AutoClaw 2.0 是「打开客户端即自动领取」，
+    # 不需要脚本点击，所以这里长期停用（enabled: false），2.0 由主人打开客户端完成。
+    # 恢复 1.0 路线：删掉 enabled/reason，改成 disabled_from~disabled_to 观察即可。
+    enabled: false
+    reason: "AutoClaw 1.0 活动已下线无签到入口；2.0 打开即自动领取，不再走自动点击"

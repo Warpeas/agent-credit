@@ -446,6 +446,20 @@ def warm_token() -> bool:
     return left2 > 60
 
 
+def _amount_int(v) -> int:
+    """服务端金额 → int：容忍 int / 浮点 / "400.00" 这类小数字符串。
+
+    2026-12-20 实况：/credit/details 的 granted_amount 返回了字符串 "400.00"，
+    int("400.00") 直接抛 ValueError，把 verify_claim 整条链路打断（回执已成功、
+    账没丢，但每次都要靠 checkin 计划重试才按 already 入账）。
+    空值 / None / 解析不了的一律兜底 0，与原来的 `int(x or 0)` 语义一致。
+    """
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return 0
+
+
 def today_granted() -> int | None:
     """服务端今天这一格实际发放的积分，已签才有值。
 
@@ -471,7 +485,7 @@ def today_granted() -> int | None:
     today = next((d for d in (data.get("days") or []) if d.get("is_today")), None)
     if not today or today.get("status") != DAY_CLAIMED:
         return None
-    return int(today.get("points") or 0)
+    return _amount_int(today.get("points"))
 
 
 def _day_cn(ms) -> str:
@@ -511,8 +525,8 @@ def _today_and_latest_grants() -> tuple[list[dict] | None, str]:
         if granted_at != today:
             continue
         today_grants.append({
-            "granted": int(d.get("granted_amount") or 0),
-            "remain": int(d.get("remaining_amount") or 0),
+            "granted": _amount_int(d.get("granted_amount")),
+            "remain": _amount_int(d.get("remaining_amount")),
             "expires": _day_cn(d.get("expire_at_ms")),
         })
     return today_grants, latest
@@ -589,7 +603,7 @@ def cmd_auto() -> int:
     if today and today.get("status") == DAY_CLAIMED:
         print(f"[already] 今日已签到（服务端 day_no={today.get('day_no')} status=Claimed），不重复领取")
         # 已签也报实发额：补账/重跑时让 checkin.py 能按服务端口径入账
-        got = int(today.get("points") or 0)
+        got = _amount_int(today.get("points"))
         if got:
             print(f"[granted] {got}")
         return 0
@@ -626,7 +640,7 @@ def cmd_auto() -> int:
             panel = panel.get("panel") or panel
             day = next((d for d in (panel.get("days") or []) if d.get("is_today")), None)
             if day:
-                receipt = int(day.get("points") or 0)
+                receipt = _amount_int(day.get("points"))
         except (TypeError, ValueError, AttributeError):
             receipt = 0
         if not receipt:

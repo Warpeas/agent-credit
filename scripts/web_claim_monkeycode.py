@@ -1,186 +1,225 @@
 # -*- coding: utf-8 -*-
-"""MonkeyCode 网页端每日签到（2026-11-16 接入）。
+"""MonkeyCode 网页端每日签到 —— 走「可见窗口 + 真实 SendInput」统一路径。
 
-机制（实测 2026-11-16）：
-  登录 monkeycode-ai.com → 控制台左侧栏有「签到领积分 +100」菜单按钮
-  → 点击即签到成功（无弹窗、无验证码，网页 UI 路线没有客户端 API 那道
-  captcha），积分立即 +100，侧栏签到菜单项随即消失（天然幂等）。
-  实测：Yina 177 → 277。
+2026-12-21 重写：不再用 Playwright 的 page.click。签到按钮的点击与「积分前后」
+读取都走共享输入层（agent_credit/visible_input.py → scripts/visible_input_lib.ps1）：
+可见 Edge 窗口 + UIA 只做定位 + SendInput 真实点击。
 
-登录态：data/webprofiles/monkeycode/（2026-11-16 手机验证码登录，
-Edge 自己保管 cookie，本脚本不读不导出——research/SAFETY.md 规则 1）。
-登录态失效 exit 3 报 NEED_LOGIN；由 checkin 回落到本机已安装的 MonkeyCode
-桌面客户端 UIA 路线，不保留人工登录等待，也不阻塞其余账户继续签到。
-注意：登录页的微信二维码与短信验证码在自动化 profile 下都可能被长亭
-CAP 组件的 Worker timeout 卡住（已加 --disable-features=TrackingPrevention
-与 --disable-blink-features=AutomationControlled 规避，登录成功一次后
-长期有效，无需每天登录）。
+机制（实测 2026-11-16）：登录 monkeycode-ai.com → 控制台左侧栏「签到领积分 +100」
+菜单按钮，点击即签到成功（无弹窗、无验证码），积分立即 +100，签到菜单项随即消失
+（天然幂等）。
 
-失效条件：
-  - 侧栏「签到领积分」文案/结构改版
-  - 「订阅重要通知」弹窗出现且 Close 按钮改名
-  - 登录态失效模式变化
+登录态：data/webprofiles/monkeycode/（Edge 自己保管 cookie，本脚本不读不导出——
+research/SAFETY.md 规则 1）。登录态失效 exit 3 报 NEED_LOGIN，由 checkin 回落到
+本机桌面客户端 UIA 路线。
 
 跑法：python scripts/web_claim_monkeycode.py
-退出码：0=完成  2=待人工（页面异常）  3=未登录（转客户端兜底）  其它=失败
+退出码：0=完成  2=待人工（签到没确认生效）  3=未登录（转客户端兜底）
 """
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-try:
-    from playwright.sync_api import sync_playwright
-except ImportError:
-    # 2026-11-21：解释器迁移（workbuddy 内置 → 系统 Python 3.12）后，site-packages
-    # 各机独立维护。缺依赖时报明确错误 + 安装命令，failed detail 一眼可读，
-    # 不再裸抛 ModuleNotFoundError。
-    print("[setup] 本解释器缺 playwright。请在对应解释器下执行：", flush=True)
-    print('  python -m pip install -r requirements.txt', flush=True)
-    sys.exit(3)
-
 REPO = Path(__file__).resolve().parent.parent
-OUT = REPO / "logs" / "webclaim_monkeycode"
+sys.path.insert(0, str(REPO))
+
+from agent_credit import visible_input  # noqa: E402
+
 PROFILE = REPO / "data" / "webprofiles" / "monkeycode"
 URL = "https://monkeycode-ai.com/console/tasks"
+TITLE = "monkeycode|MonkeyCode"
+# 只认浏览器窗口（桌面客户端也在本机跑，靠进程名区分）
+BROWSER_PROC = "msedge|chrome|quark|brave|vivaldi|firefox|360se|QQBrowser"
 DAILY = 100
 LAUNCH_ARGS = [
-    "--window-size=1440,900",
-    "--disable-features=TrackingPrevention",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    # msImplicitSignin：阻止 Windows 账户在启动时把 MSA 静默登回来（2026-12-21
+    # 实测，不关它 account_info 会被重新写回；msEdgeIdentityIntegration 是无效名）。
+    "--disable-features=TrackingPrevention,msEdgeSync,msImplicitSignin",
     "--disable-blink-features=AutomationControlled",
 ]
-
-OUT.mkdir(parents=True, exist_ok=True)
-PROFILE.mkdir(parents=True, exist_ok=True)
+EDGE_PATHS = [
+    Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+    Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+]
+CLAIM_BTN = r"^签到领积分"
+LOGIN_HINT = re.compile(r"^(登录|立即登录|Sign in)$")
+# 页面上的「基础会员 N」：余额上四位数后显示 2,977 / 3,077，千分位要整段吃进来
+POINTS = re.compile(r"基础会员\s*([\d,]+)")
+# 打开页面前是否已经有同标题窗口：有就是主人/上一轮留下的，收尾绝不关它
+_had_window = False
 
 
 def log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def close_subscribe_popup(page) -> bool:
-    """首次进入常有「订阅重要通知」弹窗挡住整页，关掉它。"""
+def edge_exe() -> Path | None:
+    for path in EDGE_PATHS:
+        if path.is_file():
+            return path
+    return None
+
+
+def open_page() -> subprocess.Popen | None:
+    exe = edge_exe()
+    if exe is None:
+        log("未找到 msedge.exe，退回系统默认浏览器（同样是可见窗口，无自动化开关）")
+        visible_input.open_url(URL)
+        return None
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    args = [str(exe), f"--user-data-dir={PROFILE}", "--new-window", "--window-size=1440,900",
+            *LAUNCH_ARGS, URL]
     try:
-        body = page.inner_text("body", timeout=5000)
-    except Exception:
-        return False
-    if "订阅重要通知" not in body:
-        return False
-    for el in page.query_selector_all("button"):
-        try:
-            if (el.inner_text() or "").strip() == "Close":
-                el.click()
-                time.sleep(2)
-                log("已关闭订阅弹窗")
-                return True
-        except Exception:
-            continue
-    return False
+        proc = subprocess.Popen(args, close_fds=True)
+    except OSError as exc:
+        log(f"启动 Edge 失败：{exc}")
+        return None
+    log(f"已在可见窗口打开控制台（pid={proc.pid}）")
+    return proc
 
 
-def parse_points(body: str) -> int | None:
-    """从页面正文里取「基础会员 N」的积分数字。
-
-    2026-12-21：余额上到四位数后页面显示 `2,977` / `3,077`，旧正则 `(\\d+)`
-    只吃到逗号前的 `2`/`3`，于是「签到后 +100」被算成 +1、台账少记 99 分。
-    现在整段带千分位的数字都吃进来，落库前去掉逗号。
-    """
-    m = re.search(r"基础会员\s*\n?\s*([\d,]+)", body)
+def parse_points(text: str) -> int | None:
+    m = POINTS.search(text or "")
     if not m:
         return None
     digits = m.group(1).replace(",", "")
     return int(digits) if digits.isdigit() else None
 
 
-def read_points(page) -> int | None:
-    """读侧栏账户卡积分数字（'Yina 基础会员 2,977'）。"""
-    try:
-        body = page.inner_text("body", timeout=8000)
-    except Exception:
-        return None
-    return parse_points(body)
+def snapshot(label: str = "monkeycode") -> tuple[str, list[str]]:
+    ok, detail, payload = visible_input.read(
+        process=BROWSER_PROC, title=TITLE, wait=45, label=label)
+    if not ok:
+        log(f"窗口不可用：{detail}")
+        return "", []
+    names = visible_input.element_names(payload)
+    text = visible_input.window_text(payload) or "\n".join(names)
+    return text, names
+
+
+def has(text: str, names: list[str], pattern: str) -> bool:
+    return any(re.search(pattern, n) for n in names) or bool(re.search(pattern, text or ""))
+
+
+def wait_for_page(timeout: int = 40) -> tuple[str, list[str]]:
+    """等控制台真正渲染出来（窗口出现 ≠ 页面加载完），否则会把未加载当成未登录。"""
+    marker = r"基础会员|签到领积分"
+    deadline = time.time() + timeout
+    while True:
+        text, names = snapshot()
+        if has(text, names, marker) or any(LOGIN_HINT.match(n.strip()) for n in names):
+            return text, names
+        if time.time() >= deadline:
+            return text, names
+        time.sleep(3)
+
+
+def close_subscribe_popup(text: str, names: list[str]) -> None:
+    """首次进入常有「订阅重要通知」弹窗挡住整页，点 Close 关掉（同样是真实点击）。"""
+    if "订阅重要通知" not in (text or ""):
+        return
+    for pattern in (r"^Close$", r"^关闭$"):
+        ok, detail, _ = visible_input.click(
+            process=BROWSER_PROC, title=TITLE, name=pattern,
+            wait=6, expect_seconds=2, label="monkeycode")
+        if ok:
+            log("已关闭订阅弹窗")
+            time.sleep(1.5)
+            return
 
 
 def main() -> int:
-    today = datetime.now().strftime("%Y-%m-%d")
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            str(PROFILE), channel="msedge", headless=False, args=LAUNCH_ARGS)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        try:
-            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            time.sleep(10)
-            close_subscribe_popup(page)
+    global _had_window
+    # 先看有没有同标题窗口：有就说明浏览器本来就开着（主人的/上一轮的），收尾不能关
+    _had_window = visible_input.read(
+        process=BROWSER_PROC, title=TITLE, wait=1, label="monkeycode")[0]
+    proc = open_page()
 
-            # 登录态判据：被踢到 /login = 登录态失效
-            if "/login" in page.url:
-                log("登录态失效：被重定向到登录页")
-                page.screenshot(path=str(OUT / f"nologin_{today}.png"))
-                print("NEED_LOGIN: 网页登录态失效", flush=True)
-                return 3
+    text, names = wait_for_page()
+    if not text and not names:
+        print("PENDING: 打不开 MonkeyCode 网页窗口，人工检查", flush=True)
+        _cleanup(proc)
+        return 2
 
-            slug = datetime.now().strftime("%H%M%S")
-            points_before = read_points(page)
-            log(f"登录态有效，当前积分 {points_before}")
+    close_subscribe_popup(text, names)
+    text, names = snapshot()
 
-            btn = None
-            for el in page.query_selector_all("button, a, [role=button]"):
-                try:
-                    t = (el.inner_text() or "").strip()
-                except Exception:
-                    continue
-                if t.startswith("签到领积分"):
-                    btn = el
-                    break
+    logged_in = "基础会员" in (text or "") or has(text, names, CLAIM_BTN)
+    if not logged_in:
+        hint = "被重定向到登录页" if has(text, names, LOGIN_HINT.pattern) else "没有登录态证据"
+        log(f"登录态失效：{hint}")
+        print("NEED_LOGIN: 网页登录态失效", flush=True)
+        _cleanup(proc)
+        return 3
 
-            if btn is None:
-                # 侧栏签到入口消失 = 今日已签（菜单项签完即隐，天然幂等）
-                log("侧栏无「签到领积分」入口——今日已签")
-                print("already: 今日已签（签到入口未出现）", flush=True)
-                return 0
+    before = parse_points(text)
+    log(f"登录态有效，当前积分 {before}")
 
-            try:
-                btn.click(timeout=8000)
-                log("已点击「签到领积分」")
-            except Exception as exc:
-                # 首击常已生效，弹窗遮罩挡住后续重试导致 click 超时；
-                # 是否签成以积分/入口状态为准
-                log(f"点击报超时（可能已生效）: {str(exc)[:100]}")
-            time.sleep(6)
+    if not has(text, names, CLAIM_BTN):
+        # 侧栏签到入口消失 = 今日已签（领完即隐，天然幂等）
+        log("侧栏无「签到领积分」入口——今日已签")
+        print(f"already: 今日已签（签到入口未出现，当前积分 {before}）", flush=True)
+        print(f"[granted] {DAILY}", flush=True)
+        _cleanup(proc)
+        return 0
 
-            points_after = read_points(page)
-            entry_gone = True
-            for el in page.query_selector_all("button, a, [role=button]"):
-                try:
-                    t = (el.inner_text() or "").strip()
-                except Exception:
-                    continue
-                if t.startswith("签到领积分"):
-                    entry_gone = False
-                    break
+    log("用真实 SendInput 点「签到领积分」")
+    ok, detail, _ = visible_input.click(
+        process=BROWSER_PROC, title=TITLE, name=CLAIM_BTN,
+        wait=15, expect_seconds=2, label="monkeycode")
+    if not ok:
+        log(f"点击没成：{detail}")
 
-            page.screenshot(path=str(OUT / f"claim_{today}_{slug}.png"))
-            gained = None
-            if points_before is not None and points_after is not None:
-                gained = points_after - points_before
-            log(f"点击后积分 {points_before} -> {points_after}（差 {gained}），入口消失={entry_gone}")
+    # 签到是服务端立即生效：等入口消失 + 积分变化
+    deadline = time.time() + 20
+    after, gained = before, None
+    entry_gone = False
+    while time.time() < deadline:
+        time.sleep(2)
+        text, names = snapshot()
+        after = parse_points(text)
+        entry_gone = not has(text, names, CLAIM_BTN)
+        if after is not None and before is not None:
+            gained = after - before
+        if entry_gone and (gained is None or gained > 0):
+            break
 
-            if entry_gone and (gained == DAILY or points_after is None):
-                print(f"[granted] {DAILY}", flush=True)
-                return 0
-            if entry_gone and gained is not None and gained > 0:
-                print(f"[granted] {gained}", flush=True)
-                return 0
-            # 入口还在 = 签到没生效；积分异常上涨 = 口径变化，都交人工核对
-            print("PENDING: 签到未确认生效（入口仍在或积分异常），人工核对后 "
-                  "credit record monkeycode_credit claimed 100", flush=True)
-            return 2
-        finally:
-            time.sleep(3)
-            ctx.close()
+    log(f"点击后积分 {before} -> {after}（差 {gained}），入口消失={entry_gone}")
+    if entry_gone and gained is not None and gained > 0:
+        print(f"[granted] {gained}", flush=True)
+        _cleanup(proc)
+        return 0
+    if entry_gone:
+        print(f"[granted] {DAILY}", flush=True)
+        _cleanup(proc)
+        return 0
+    print("PENDING: 签到未确认生效（入口仍在或积分异常），人工核对后 "
+          f"credit record monkeycode_credit claimed {DAILY}", flush=True)
+    _cleanup(proc)
+    return 2
+
+
+def _cleanup(proc: subprocess.Popen | None) -> None:
+    """只关本轮自己打开的窗口；打开前就存在的窗口（主人的浏览器）绝不关。"""
+    del proc
+    if _had_window:
+        log("打开前已有同标题窗口，保留不动")
+        return
+    for attempt in (1, 2):
+        ok, detail = visible_input.close(process=BROWSER_PROC, title=TITLE, label="monkeycode")
+        if ok:
+            return
+        log(f"关闭窗口未生效（第 {attempt} 次）：{detail}")
+        time.sleep(2)
 
 
 if __name__ == "__main__":

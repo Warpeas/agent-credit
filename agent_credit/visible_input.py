@@ -58,11 +58,15 @@ def run(
     wait: int = 30,
     expect_seconds: int = 20,
     label: str = "visible",
+    method: str = "",
+    methods: list[str] | None = None,
 ) -> dict[str, Any]:
-    """跑一次共享层动作（text / click / find / raise），返回结果字典。
+    """跑一次共享层动作（text / click / find / raise / close），返回结果字典。
 
     返回的 status：ok / notfound / blocked / pending / failed。
     `text` 是窗口正文（UIA TextPattern），`names` 是可见控件名，`element` 是点击目标。
+    `method` 指定点击方式（sendinput / mouse_event / uia-invoke / dispatch）；
+    `methods` 给 dispatch 用（按序尝试），不传就用共享层默认顺序。
     """
     if not SCRIPT.is_file():
         return {"status": "failed", "detail": f"缺少 {SCRIPT}"}
@@ -72,6 +76,10 @@ def run(
         "-WaitSeconds", str(int(wait)),
         "-ExpectSeconds", str(int(expect_seconds)),
     ]
+    if method:
+        cmd += ["-Method", method]
+    if methods:
+        cmd += ["-Methods", ",".join(str(m) for m in methods)]
     if process:
         cmd += ["-ProcessMatch", process]
     if title:
@@ -113,10 +121,15 @@ def click(
     wait: int = 30,
     expect_seconds: int = 20,
     label: str = "visible",
+    method: str = "sendinput",
 ) -> tuple[bool, str, dict[str, Any]]:
-    """定位控件并 SendInput 点击。返回 (是否点成, 说明, 原始结果)。"""
+    """定位控件并点击（默认 SendInput）。返回 (是否点成, 说明, 原始结果)。
+
+    method 可换 sendinput / mouse_event / uia-invoke / dispatch；签到流程保持默认
+    sendinput 不变，需要「点不动就换一种」的调用方用 agent_credit.click_strategies。
+    """
     payload = run("click", process=process, title=title, name=name, expect=expect,
-                  wait=wait, expect_seconds=expect_seconds, label=label)
+                  wait=wait, expect_seconds=expect_seconds, label=label, method=method)
     status = str(payload.get("status") or "")
     detail = str(payload.get("detail") or status)
     return status == "ok", detail, payload

@@ -8,8 +8,13 @@
 # 使用方式：dot-source（不是调用），文件本身没有 param 块。
 #   . "$PSScriptRoot\visible_input_lib.ps1"
 # 网页端（scripts/visible_click.ps1）与客户端（scripts/ui_claim_xiaohuanxiong.ps1）
-# 共用这里的 Move-CursorHuman / Click-ElementHuman / Find-ElementByName，
+# 共用这里的 Find-ElementByName / Move-CursorHuman / Click-ElementHuman，
 # 不再各写一套点击。
+#
+# 点击方式拆成独立策略函数（Invoke-ClickBySendInput / Invoke-ClickByMouseEvent /
+# Invoke-ClickByUiaPattern），另配 Invoke-ClickDispatch 按顺序逐个尝试：
+#   签到流程只用 SendInput（Click-ElementHuman 即它，行为不变）；
+#   其它项目要「点不动就换一种」时调调度器。经验见 doc/click-strategies.md。
 #
 # 红线：只做「移动 / 按下 / 抬起 / 置前 / 窗口挪回屏内」，绝不模拟或绕过滑块验证；
 #   绝不把窗口停到屏外（历史实现有过屏外停放，已禁止）。
@@ -103,13 +108,14 @@ public static class VisibleWinNative {
   }
 }
 
-// 输入层：绝对坐标 SendInput（真实输入队列）。不用 mouse_event、不用 InvokePattern 兜点击。
+// 输入层：绝对坐标 SendInput（真实输入队列）。mouse_event 只作兜底，见 Legacy*。
 public static class HumanInput {
   [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
     public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
   }
   [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public MOUSEINPUT mi; }
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int cb);
+  [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
   const uint MOVE = 0x0001, ABS = 0x8000, VDESK = 0x4000, DOWN = 0x0002, UP = 0x0004;
   static void Send(uint flags, int dx, int dy) {
     var inp = new INPUT[1];
@@ -118,16 +124,32 @@ public static class HumanInput {
     inp[0].mi.time = 0; inp[0].mi.dwExtraInfo = IntPtr.Zero;
     SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
   }
-  public static void MoveTo(int x, int y) {
+  static int[] Abs(int x, int y) {
     int[] v = VisibleWinNative.VirtualScreen();
     int w = v[2], h = v[3];
-    if (w < 2 || h < 2) { return; }
-    int ax = (int)Math.Round((x - v[0]) * 65535.0 / (w - 1));
-    int ay = (int)Math.Round((y - v[1]) * 65535.0 / (h - 1));
-    Send(MOVE | ABS | VDESK, ax, ay);
+    if (w < 2 || h < 2) { return null; }
+    return new int[] {
+      (int)Math.Round((x - v[0]) * 65535.0 / (w - 1)),
+      (int)Math.Round((y - v[1]) * 65535.0 / (h - 1))
+    };
+  }
+  public static void MoveTo(int x, int y) {
+    int[] a = Abs(x, y);
+    if (a == null) { return; }
+    Send(MOVE | ABS | VDESK, a[0], a[1]);
   }
   public static void LeftDown() { Send(DOWN, 0, 0); }
   public static void LeftUp() { Send(UP, 0, 0); }
+
+  // 兜底：老 API mouse_event。同为内核级注入，但可被钩子/驱动过滤，且不带 SendInput
+  // 的 time/dwExtraInfo 语义，所以只在 SendInput 失败时才用（见 Invoke-ClickDispatch）。
+  public static void LegacyMoveTo(int x, int y) {
+    int[] a = Abs(x, y);
+    if (a == null) { return; }
+    mouse_event(MOVE | ABS | VDESK, a[0], a[1], 0, UIntPtr.Zero);
+  }
+  public static void LegacyLeftDown() { mouse_event(DOWN, 0, 0, 0, UIntPtr.Zero); }
+  public static void LegacyLeftUp() { mouse_event(UP, 0, 0, 0, UIntPtr.Zero); }
 }
 "@
 }
@@ -331,16 +353,42 @@ function Move-CursorHuman([int]$tx, [int]$ty) {
     Start-Sleep -Milliseconds ([int](Get-Rand 120 320))
 }
 
-# 在控件矩形内随机取点，用 SendInput 按下/抬起。落点不在窗口可见区域内、或被别的
-# 窗口盖住时直接放弃，绝不盲点。
-function Click-ElementHuman($el, [IntPtr]$windowHandle) {
-    if (-not (Test-ElementInWindow $el $windowHandle)) { return $false }
+# ── 点击方式（策略）────────────────────────────────────────────────────────
+# 每种方式一个函数，签名统一 ($el, [IntPtr]$windowHandle) → $true/$false，互不依赖；
+# Invoke-ClickDispatch 按顺序逐个试。哪种方式会被验证码识别、坐标/前台的坑，
+# 见 doc/click-strategies.md。
+
+# 在控件矩形内随机取点（避开边缘），并要求控件矩形落在窗口可见区域内。
+# 不满足就返回 $null——那种坐标点下去是盲点，任何策略都不许点。
+function Get-ClickSpot($el, [IntPtr]$windowHandle) {
+    if (-not (Test-ElementInWindow $el $windowHandle)) { return $null }
     $rect = $el.Current.BoundingRectangle
-    if ($rect.Width -lt 4 -or $rect.Height -lt 4) { return $false }
+    if ($rect.Width -lt 4 -or $rect.Height -lt 4) { return $null }
     $mw = [Math]::Max(2, $rect.Width * 0.18)
     $mh = [Math]::Max(2, $rect.Height * 0.18)
-    $x = [int][Math]::Round((Get-Rand ($rect.X + $mw) ($rect.X + $rect.Width - $mw)))
-    $y = [int][Math]::Round((Get-Rand ($rect.Y + $mh) ($rect.Y + $rect.Height - $mh)))
+    return @{
+        x = [int][Math]::Round((Get-Rand ($rect.X + $mw) ($rect.X + $rect.Width - $mw)))
+        y = [int][Math]::Round((Get-Rand ($rect.Y + $mh) ($rect.Y + $rect.Height - $mh)))
+    }
+}
+
+# 落点确实在目标窗口最上层；不在就再抢一次前台复核（只重试一次，不硬来）。
+function Confirm-ClickSpot([IntPtr]$windowHandle, [int]$x, [int]$y) {
+    if (Test-WindowOnTop $windowHandle $x $y) { return $true }
+    [void][VisibleWinNative]::ForceForeground($windowHandle)
+    Start-Sleep -Milliseconds 500
+    return (Test-WindowOnTop $windowHandle $x $y)
+}
+
+function Restore-Cursor($saved) {
+    if ($saved) { [HumanInput]::MoveTo($saved.X, $saved.Y) }
+}
+
+# 策略 1（默认）：真实 SendInput + 拟人轨迹。过 aliyunCaptcha 的就是这条。
+function Invoke-ClickBySendInput($el, [IntPtr]$windowHandle) {
+    $spot = Get-ClickSpot $el $windowHandle
+    if (-not $spot) { return $false }
+    $x = $spot.x; $y = $spot.y
     $saved = New-Object VisibleWinNative+POINT
     [void][VisibleWinNative]::GetCursorPos([ref]$saved)
     try {
@@ -352,13 +400,9 @@ function Click-ElementHuman($el, [IntPtr]$windowHandle) {
         Start-Sleep -Milliseconds ([int](Get-Rand 180 420))
         Move-CursorHuman $x $y
         Start-Sleep -Milliseconds ([int](Get-Rand 60 180))
-        if (-not (Test-WindowOnTop $windowHandle $x $y)) {
-            [void][VisibleWinNative]::ForceForeground($windowHandle)
-            Start-Sleep -Milliseconds 500
-            if (-not (Test-WindowOnTop $windowHandle $x $y)) {
-                Write-Output "#click: 落点 $x,$y 不在目标窗口最上层，放弃点击"
-                return $false
-            }
+        if (-not (Confirm-ClickSpot $windowHandle $x $y)) {
+            Write-Output "#click: 落点 $x,$y 不在目标窗口最上层，放弃点击"
+            return $false
         }
         [HumanInput]::LeftDown()
         Start-Sleep -Milliseconds ([int](Get-Rand 90 190))
@@ -370,7 +414,87 @@ function Click-ElementHuman($el, [IntPtr]$windowHandle) {
         Start-Sleep -Milliseconds ([int](Get-Rand 400 900))
         return $true
     } catch { return $false }
-    finally { [HumanInput]::MoveTo($saved.X, $saved.Y) }
+    finally { Restore-Cursor $saved }
+}
+
+# 策略 2（兜底）：老 API mouse_event。安全闸与 SendInput 相同（前台 + 落点复核），
+# 只是不做拟人轨迹。仅当 SendInput 被钩子/驱动过滤时才有意义。
+function Invoke-ClickByMouseEvent($el, [IntPtr]$windowHandle) {
+    $spot = Get-ClickSpot $el $windowHandle
+    if (-not $spot) { return $false }
+    $x = $spot.x; $y = $spot.y
+    $saved = New-Object VisibleWinNative+POINT
+    [void][VisibleWinNative]::GetCursorPos([ref]$saved)
+    try {
+        if (-not [VisibleWinNative]::ForceForeground($windowHandle)) {
+            Write-Output "#click: 没抢到前台，本次不点击（mouse_event）"
+            return $false
+        }
+        Start-Sleep -Milliseconds 200
+        [HumanInput]::LegacyMoveTo($x, $y)
+        Start-Sleep -Milliseconds 150
+        if (-not (Confirm-ClickSpot $windowHandle $x $y)) {
+            Write-Output "#click: 落点 $x,$y 不在目标窗口最上层，放弃点击（mouse_event）"
+            return $false
+        }
+        [HumanInput]::LegacyLeftDown()
+        Start-Sleep -Milliseconds 120
+        [HumanInput]::LegacyLeftUp()
+        Start-Sleep -Milliseconds 600
+        return $true
+    } catch { return $false }
+    finally { Restore-Cursor $saved }
+}
+
+# 策略 3：UIA InvokePattern 直接触发。不动鼠标、不用前台，适合没有风控的普通 Win32/
+# Electron UI；但它不经过输入队列，风控会当成程序化触发（aliyunCaptcha 直接判自动化）。
+function Invoke-ClickByUiaPattern($el, [IntPtr]$windowHandle) {
+    try {
+        if (-not (Test-ElementInWindow $el $windowHandle)) { return $false }
+        $pattern = $null
+        if (-not $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+            Write-Output "#click: 控件不支持 InvokePattern"
+            return $false
+        }
+        ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
+        Start-Sleep -Milliseconds 300
+        return $true
+    } catch {
+        Write-Output ("#click: InvokePattern 失败：" + $_.Exception.Message)
+        return $false
+    }
+}
+
+# 调度器：按给定顺序逐个策略尝试，第一个成功就停。返回
+# @{ ok; method; attempts = @("sendinput=fail", "mouse_event=ok", ...) }
+function Invoke-ClickDispatch($el, [IntPtr]$windowHandle, [string[]]$Methods) {
+    $tried = New-Object System.Collections.Generic.List[string]
+    if (-not $Methods -or $Methods.Count -eq 0) { $Methods = @("sendinput", "mouse_event", "uia-invoke") }
+    foreach ($m in $Methods) {
+        $name = ([string]$m).Trim().ToLower()
+        if (-not $name) { continue }
+        $ok = $false
+        if ($name -eq "sendinput") { $ok = Invoke-ClickBySendInput $el $windowHandle }
+        elseif ($name -eq "mouse_event") { $ok = Invoke-ClickByMouseEvent $el $windowHandle }
+        elseif ($name -eq "uia-invoke") { $ok = Invoke-ClickByUiaPattern $el $windowHandle }
+        else {
+            $tried.Add("$name=unknown")
+            continue
+        }
+        if ($ok) { $tried.Add("$name=ok") } else { $tried.Add("$name=fail") }
+        if ($ok) {
+            Write-Output "#click: 方式 $name 成功"
+            return @{ ok = $true; method = $name; attempts = @($tried) }
+        }
+        Write-Output "#click: 方式 $name 没成功，试下一种"
+    }
+    Write-Output ("#click: 所有方式都失败：" + ($tried -join ", "))
+    return @{ ok = $false; method = ""; attempts = @($tried) }
+}
+
+# 兼容旧调用名（客户端脚本与历史调用点）：等义于 SendInput 策略。
+function Click-ElementHuman($el, [IntPtr]$windowHandle) {
+    return (Invoke-ClickBySendInput $el $windowHandle)
 }
 
 # 找「当前可见、标题匹配」的顶层窗口（不限定进程：默认浏览器可能是 Edge/Quark/Chrome）。

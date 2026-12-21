@@ -10,10 +10,17 @@
 #   -Action click -WindowTitle '小浣熊' -NamePattern '积分'   定位控件并 SendInput 点击
 #   -Action click ... -ExpectRegex '积分构成' -ExpectSeconds 20
 #                                                           点完轮询正文，等到即返回
+#   -Action click ... -Method mouse_event                   换老 API 兜底点击
+#   -Action click ... -Method uia-invoke                    走 UIA InvokePattern（程序化）
+#   -Action click ... -Method dispatch -Methods sendinput,mouse_event,uia-invoke
+#                                                           按序逐个尝试，第一个成功即停
 # 退出码：0=成功  2=没找到窗口/控件或被遮挡（不是故障）  1=异常
 param(
     [ValidateSet("click", "find", "text", "raise", "close")]
     [string]$Action = "click",
+    [ValidateSet("sendinput", "mouse_event", "uia-invoke", "dispatch")]
+    [string]$Method = "sendinput",
+    [string[]]$Methods = @("sendinput", "mouse_event", "uia-invoke"),
     [string]$ProcessMatch = "",
     [string]$WindowTitle = "",
     [string]$NamePattern = "",
@@ -27,22 +34,31 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 . (Join-Path $PSScriptRoot "visible_input_lib.ps1")
 
+# 命令行传 -Methods a,b 时 PowerShell 把整串当一个元素，这里统一拆开
+$Methods = @($Methods | ForEach-Object { ([string]$_).Split(",") } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 $script:Window = $null
 $script:Element = $null
 $script:Text = ""
 $script:Names = @()
 $script:Note = ""
+# 实际生效的方式（dispatch 失败时为空）：故意不复用 -Method 参数变量，
+# 那个变量带 ValidateSet，写空串会直接抛 MetadataError
+$script:UsedMethod = $Method
+$script:Attempts = @()
 
 function Save-Result([string]$status, [string]$detail, [int]$code) {
     $payload = [ordered]@{
-        status  = $status
-        detail  = $detail
-        action  = $Action
-        note    = $script:Note
-        window  = $null
-        element = $null
-        text    = ""
-        names   = @($script:Names | Select-Object -First 200)
+        status   = $status
+        detail   = $detail
+        action   = $Action
+        method   = $script:UsedMethod
+        attempts = @($script:Attempts)
+        note     = $script:Note
+        window   = $null
+        element  = $null
+        text     = ""
+        names    = @($script:Names | Select-Object -First 200)
     }
     if ($script:Window) {
         try {
@@ -145,13 +161,28 @@ if ($Action -eq "find") {
     Save-Result "ok" ("找到控件：" + $el.Current.Name) 0
 }
 
-# 4) 真实 SendInput 点击（UIA 只负责定位）
-$clicked = Click-ElementHuman $el $hwnd
+# 4) 点击（UIA 只负责定位）：默认 SendInput；-Method 可换方式或用调度器逐个试
+$clicked = $false
+if ($Method -eq "dispatch") {
+    $res = Invoke-ClickDispatch $el $hwnd $Methods
+    $script:UsedMethod = [string]$res.method
+    $script:Attempts = @($res.attempts)
+    $clicked = [bool]$res.ok
+} elseif ($Method -eq "mouse_event") {
+    $script:Attempts = @("mouse_event")
+    $clicked = Invoke-ClickByMouseEvent $el $hwnd
+} elseif ($Method -eq "uia-invoke") {
+    $script:Attempts = @("uia-invoke")
+    $clicked = Invoke-ClickByUiaPattern $el $hwnd
+} else {
+    $script:Attempts = @("sendinput")
+    $clicked = Click-ElementHuman $el $hwnd
+}
 if (-not $clicked) {
     $script:Text = [string](Get-UiaText $root)
-    Save-Result "blocked" ("控件已定位（" + $el.Current.Name + "），但落点不在窗口最上层，本次未点击") 2
+    Save-Result "blocked" ("控件已定位（" + $el.Current.Name + "），但点击未生效（方式：" + $Method + "）") 2
 }
-Write-Output "#click: SendInput 已点击「$($el.Current.Name)」"
+Write-Output ("#click: " + $script:UsedMethod + " 已点击「" + $el.Current.Name + "」")
 
 if (-not $ExpectRegex) {
     Start-Sleep -Milliseconds 800

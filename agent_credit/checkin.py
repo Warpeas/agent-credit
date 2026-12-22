@@ -196,6 +196,28 @@ def _marker_line(out: str, tag: str) -> str:
     return ""
 
 
+def _unconfirmed_final(out: str) -> str:
+    """[unconfirmed] 是否仍是最终结论（之后没有成功标记）。
+
+    2026-12-22 实况：MiniMax 回执成功但明细没出 → 脚本打印 [unconfirmed] 改走
+    UI 兜底 → 兜底点击成功、明细补出今日条目 → 又打印 [granted] 1000 与
+    [ok] 签到成功（UI 兜底）。旧逻辑只要看到过 [unconfirmed] 就判 pending，
+    把这次已到账的成功又记成「未确认到账」（当天 sync 已入账 1000 却 pending）。
+    现在：[unconfirmed] 之后还有 [granted] 且 [ok]/签到成功 → 不算未确认，按成功走。
+    """
+    lines = (out or "").splitlines()
+    idx = None
+    for i, line in enumerate(lines):
+        if "[unconfirmed]" in line:
+            idx = i
+    if idx is None:
+        return ""
+    tail = "\n".join(lines[idx + 1:])
+    if "[granted]" in tail and ("[ok]" in tail or "签到成功" in tail):
+        return ""
+    return lines[idx].strip()[:300]
+
+
 def _external_already(out: str) -> bool:
     """外部脚本是否报告「今日已签」（跨机器/重跑时抢输的那台会走到这里）。
 
@@ -347,7 +369,7 @@ def checkin(
                 # 回执成功 ≠ 到账。外部脚本可用 [unconfirmed] 声明「服务端发放明细
                 # 里没有今日这笔」——这时不能照常记账，标成未确认到账等下一轮/次日
                 # 对账复核（MiniMax 2026-12-17/18 连签成功但余额不动的实况）。
-                unconfirmed = _marker_line(out, "[unconfirmed]")
+                unconfirmed = _unconfirmed_final(out)
                 if unconfirmed:
                     results.append(CheckinResult(
                         acc["id"], acc["name"], "pending",
@@ -528,18 +550,41 @@ def _write_last_results(
     _daily_chain 靠它判断「本轮某个账户到底试过没有」：Qoder 领取失败后，
     链路以前仍会在 1 分钟内再跑一遍 -Usage，白等 90s（2026-10-30 00:06 实况）。
     写失败只记一行，绝不影响签到结果。
+
+    2026-12-22：`--only` 局部跑（每小时重试 / 手动单账户）改为**合并**进当天快照——
+    以前只写这一个账户，会把其他账户的 pending 记录冲掉，下一次重试就读不到它们了。
+    当天快照已存在时只覆盖本轮跑到的账户，其余保持原样；跨天则重新开始。
     """
     if _env_flag(SYNC_SKIP_ENV) or _env_flag("AGENT_CREDIT_SKIP_EXTERNAL"):
         return
+    merged: dict[str, Any] = {}
+    try:
+        from .paths import LOG_DIR
+
+        path = LOG_DIR / "checkin_last.json"
+        if only and path.exists():
+            try:
+                prev = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                prev = None
+            if isinstance(prev, dict) and prev.get("date") == on.isoformat():
+                accounts = prev.get("accounts")
+                if isinstance(accounts, dict):
+                    merged.update(accounts)
+    except Exception:
+        path = None
     payload = {
         "date": on.isoformat(),
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "only": only,
         "accounts": {
-            r.account_id: {"status": r.status, "detail": r.detail,
-                           "deferred": bool(r.deferred),
-                           "sync_deferred": bool(r.sync_deferred)}
-            for r in results
+            **merged,
+            **{
+                r.account_id: {"status": r.status, "detail": r.detail,
+                               "deferred": bool(r.deferred),
+                               "sync_deferred": bool(r.sync_deferred)}
+                for r in results
+            },
         },
     }
     try:

@@ -10,6 +10,9 @@
 param([switch]$Unattended, [switch]$ListOnly)
 
 $ErrorActionPreference = "Continue"
+# 计划任务里显式带 -Unattended：转成 checkin 认的环境变量，别再依赖「控制台窗口
+# 可见不可见」的猜测（2026-10-29 00:34 那轮就误判过）。与 _daily_chain.ps1 同款。
+if ($Unattended) { $env:AGENT_CREDIT_GATE_UNATTENDED = "1" }
 $root = Split-Path -Parent $PSScriptRoot
 $py = "$env:USERPROFILE\.workbuddy\binaries\python\versions\3.13.12\python.exe"
 if (-not (Test-Path $py)) { $py = (Get-Command python).Source }

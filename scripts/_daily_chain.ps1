@@ -26,15 +26,24 @@ $chainStart = Get-Date
 # 阶段心跳：计划任务只显示 Running，看不出是在等键鼠空闲还是真在干活。
 # credit.py status 会读这份文件，把「等待中 / 执行中」区分开（15 分钟内的才认）。
 function Set-ChainPhase([string]$phase, [string]$note) {
+    $at = Get-Date
     try {
         $path = Join-Path $root "logs\chain_state.json"
         @{
-            date  = (Get-Date -Format "yyyy-MM-dd")
-            at    = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+            date  = $at.ToString("yyyy-MM-dd")
+            at    = $at.ToString("yyyy-MM-dd HH:mm:ss")
             pid   = $PID
             phase = $phase
             note  = $note
         } | ConvertTo-Json -Compress | Set-Content -Path $path -Encoding UTF8
+    } catch { }
+    # 每日档案 · 3-运行流程：阶段心跳另逐行追加一份，事后能复盘「当时走到哪一步」。
+    try {
+        $flowDir = Join-Path $root ("logs\daily\" + $at.ToString("yyyy-MM-dd") + "\3-运行流程")
+        New-Item -ItemType Directory -Force -Path $flowDir | Out-Null
+        [System.IO.File]::AppendAllText((Join-Path $flowDir "chain.log"),
+            ($at.ToString("yyyy-MM-dd HH:mm:ss") + " [" + $phase + "] " + $note + "`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
     } catch { }
 }
 
@@ -136,7 +145,7 @@ try {
     if ($scopedIds.Count -gt 0) {
         foreach ($id in $scopedIds) {
             if ($id -eq "ac2") {
-                if (Test-PlanBlocked "autoclaw") { Write-Host "AutoClaw 今日停用（checkin-plan.yaml），跳过 ac2"; continue }
+                if (Test-PlanBlocked "autoclaw2") { Write-Host "AutoClaw 2.0 今日停用（checkin-plan.yaml autoclaw2），跳过 ac2"; continue }
             } elseif (Test-PlanBlocked $id) {
                 Write-Host ($id + " 今日停用/时间窗外（checkin-plan.yaml），跳过")
                 continue
@@ -297,8 +306,8 @@ try {
     # 2026-12-19：以前整条链只调一次，一碰上键鼠门禁（idle<8s）就 deferred_busy
     # 结束，当天再也没有补跑——12-18 的路径解析修复也因此从未真正执行过。脚本
     # 内部现在会先等空闲；这里再做同一天内的有限次延迟重试（最多 3 次、间隔 120s）。
-    if (Test-PlanBlocked "autoclaw") {
-        Write-Host "AutoClaw 今日停用/时间窗外（checkin-plan.yaml）：跳过 2.0 自动领取（ac2）"
+    if (Test-PlanBlocked "autoclaw2") {
+        Write-Host "AutoClaw 2.0 今日停用（checkin-plan.yaml autoclaw2）：跳过 2.0 自动领取（ac2）"
     } else {
         Set-ChainPhase "ac2_checkin" "AutoClaw2 自动签到（冷启动等领取）"
         $ac2Day = (Get-Date).Date
@@ -319,8 +328,8 @@ try {
     # 采集积分明细页（只读 UI 路线，只点余额数字/获得/加载更多/返回），再对账
     # 登记逐条到期时间。checkin 末尾的自动对账会因为没有当天采集先报一次失败——
     # 预期行为，不影响退出码；这一步才是真正的登记。
-    if (Test-PlanBlocked "autoclaw") {
-        Write-Host "AutoClaw 今日停用/时间窗外（checkin-plan.yaml）：跳过积分明细采集（不拉起客户端）"
+    if (Test-PlanBlocked "autoclaw2") {
+        Write-Host "AutoClaw 2.0 今日停用（checkin-plan.yaml autoclaw2）：跳过积分明细采集（不拉起客户端）"
     } else {
         & $py -u "$root\scripts\autoclaw_credits_ui_capture2.py"
         if ($LASTEXITCODE -eq 0) {

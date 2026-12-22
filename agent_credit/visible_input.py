@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -188,8 +190,73 @@ def close(
 
     Edge 会把启动参数转交给真正的浏览器进程（Popen 拿到的 pid 随即退出），所以收尾
     按「窗口」而不是按启动 pid 来做；调用方必须先确认这个窗口是本轮打开的。
+    共享层会在发送关闭请求后再复查窗口是否真的消失（多标签确认框会点「全部关闭」），
+    所以这里的 ok 才真的表示「窗口已经关掉了」。
     """
     payload = run("close", process=process, title=title, wait=wait, label=label)
     status = str(payload.get("status") or "")
     detail = str(payload.get("detail") or status)
     return status == "ok", detail
+
+
+def window_pid(payload: dict[str, Any] | None) -> int:
+    """visible_click 结果里抓到的窗口 pid（没抓到 = 0）。"""
+    if not isinstance(payload, dict):
+        return 0
+    win = payload.get("window")
+    if isinstance(win, dict):
+        try:
+            return int(win.get("pid") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def process_belongs_to_profile(pid: int, profile: Path) -> bool:
+    """pid 的命令行是否带 --user-data-dir=<profile>（= 本自动化 profile 的窗口）。
+
+    同名标题的窗口既可能是自动化 profile 的残留，也可能是主人自己的浏览器：
+    只有命令行带我们的 profile 路径才算「自己的窗口」，失败也照常收尾。
+    """
+    if not pid:
+        return False
+    script = ("(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % int(pid))
+    try:
+        out = subprocess.check_output(
+            PS + ["-NonInteractive", "-Command", script],
+            stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+            errors="replace", timeout=20)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+    cmdline = (out or "").strip().lower().replace("/", "\\")
+    needle = str(profile).lower().replace("/", "\\")
+    return bool(cmdline) and needle in cmdline
+
+
+def clear_restore_session(profile: Path) -> None:
+    """清掉自动化 profile 里 Edge 的「恢复上次会话」数据。
+
+    2026-12-22：MonkeyCode 的 Edge profile 会恢复上次没正常关掉的标签页（会话
+    event_log 里 tab_count 逐次 4→5→6→7→9→10）。每轮再 --new-window 加一个，
+    窗口里的 MonkeyCode 标签越来越多。每次启动前把会话恢复目录删掉，就从
+    一个干净的单标签窗口开始。
+    """
+    removed = 0
+    for rel in (Path("Default") / "Sessions", Path("Default") / "Sessions_Encrypted"):
+        target = profile / rel
+        try:
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    # 旧版 Chromium 的四个会话文件（新版本不用，顺手也清掉）
+    for rel in ("Current Session", "Last Session", "Current Tabs", "Last Tabs"):
+        for base in (profile, profile / "Default"):
+            try:
+                (base / rel).unlink(missing_ok=True)
+            except OSError:
+                pass
+    if removed:
+        trace.note(f"已清掉会话恢复数据（{removed} 个目录）：{profile}", label="visible")
+

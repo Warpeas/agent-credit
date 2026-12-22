@@ -133,6 +133,12 @@ def _write(data: dict[str, Any]) -> None:
     tmp = LEDGER_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(LEDGER_PATH)
+    # 每日档案 2-台账：每次落盘顺手刷新当天快照（失败不影响主流程）
+    try:
+        from . import journal
+        journal.keep_ledger(data)
+    except Exception:
+        pass
 
 
 def load() -> dict[str, Any]:

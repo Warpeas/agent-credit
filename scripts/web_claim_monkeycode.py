@@ -54,8 +54,10 @@ CLAIM_BTN = r"^签到领积分"
 LOGIN_HINT = re.compile(r"^(登录|立即登录|Sign in)$")
 # 页面上的「基础会员 N」：余额上四位数后显示 2,977 / 3,077，千分位要整段吃进来
 POINTS = re.compile(r"基础会员\s*([\d,]+)")
-# 打开页面前是否已经有同标题窗口：有就是主人/上一轮留下的，收尾绝不关它
+# 打开页面前是否已经有同标题窗口；它是不是本自动化 profile 的窗口（命令行带
+# --user-data-dir=<PROFILE>）。主人自己浏览器的同名窗口收尾绝不关。
 _had_window = False
+_had_window_ours = False
 
 
 def log(msg: str) -> None:
@@ -138,11 +140,27 @@ def close_subscribe_popup(text: str, names: list[str]) -> None:
 
 
 def main() -> int:
-    global _had_window
-    # 先看有没有同标题窗口：有就说明浏览器本来就开着（主人的/上一轮的），收尾不能关
-    _had_window = visible_input.read(
-        process=BROWSER_PROC, title=TITLE, wait=1, label="monkeycode")[0]
-    proc = open_page()
+    global _had_window, _had_window_ours
+    # 先看有没有同标题窗口：有就复用，不再新开窗口/标签。
+    # 2026-12-22：MonkeyCode 的 profile 会恢复上次的标签（会话 event_log 里 tab_count
+    # 一路 4→5→6→7→9→10），每轮再 --new-window 加一个就越堆越多。现在：
+    #   * 已有窗口 → 复用，不开新窗口；
+    #   * 要新开 → 先清掉会话恢复数据，从一个干净的单标签窗口开始；
+    #   * 归属判断按 profile 命令行：本 profile 的残留（含上一轮失败的）失败也照常收尾。
+    ok, _detail, payload = visible_input.read(
+        process=BROWSER_PROC, title=TITLE, wait=1, label="monkeycode")
+    _had_window = ok
+    _had_window_ours = False
+    if ok:
+        pid = visible_input.window_pid(payload)
+        _had_window_ours = visible_input.process_belongs_to_profile(pid, PROFILE)
+        log("检测到已打开的 MonkeyCode 窗口，直接复用（不再新开窗口/标签）"
+            + ("（自动化 profile，收尾会关）" if _had_window_ours else "（不是自动化 profile，收尾保留）"))
+    if _had_window:
+        proc = None
+    else:
+        visible_input.clear_restore_session(PROFILE)
+        proc = open_page()
 
     text, names = wait_for_page()
     if not text and not names:
@@ -209,10 +227,14 @@ def main() -> int:
 
 
 def _cleanup(proc: subprocess.Popen | None) -> None:
-    """只关本轮自己打开的窗口；打开前就存在的窗口（主人的浏览器）绝不关。"""
+    """收尾关掉窗口：无论签到成功还是失败，自动化窗口都不留在桌面。
+
+    只关「本轮自己打开的」或「本自动化 profile 的残留」窗口；主人自己浏览器里
+    的同标题窗口（命令行没有我们的 --user-data-dir）绝不关。
+    """
     del proc
-    if _had_window:
-        log("打开前已有同标题窗口，保留不动")
+    if _had_window and not _had_window_ours:
+        log("打开前已有同标题窗口（不是自动化 profile 的窗口），保留不动")
         return
     for attempt in (1, 2):
         ok, detail = visible_input.close(process=BROWSER_PROC, title=TITLE, label="monkeycode")

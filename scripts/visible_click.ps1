@@ -126,10 +126,39 @@ if ($Action -eq "raise") {
 if ($Action -eq "close") {
     # 收尾只关「本次自己拉起的可见窗口」：走 .NET 标准的 CloseMainWindow（等于点窗口
     # 右上角关闭，浏览器自己决定是否提示），不做任何窗口消息注入、也不按映像名批量杀。
+    # 2026-12-22：旧实现 PostMessage 一被接受就报 ok，不复查窗口是否真消失——Edge 多标签
+    # 窗口会弹「您要关闭所有选项卡吗？」确认框，窗口一直挂着还以为关掉了。
+    # 现在：请求关闭 → 等窗口真消失 → 若还在，找确认框的「全部关闭」点一下 → 再等；
+    # 仍关不掉就返回 blocked（调用方会重试/如实写日志）。
     $closed = $false
     try { $closed = (Get-Process -Id $winPid -ErrorAction Stop).CloseMainWindow() } catch { }
     if (-not $closed) { Save-Result "blocked" "窗口不接受关闭请求（可能已关闭或被占用）" 2 }
-    Save-Result "ok" "已请求关闭本次打开的窗口" 0
+    $gone = $false
+    for ($i = 0; $i -lt 12; $i++) {
+        Start-Sleep -Milliseconds 500
+        if (-not [VisibleWinNative]::IsWindow($hwnd)) { $gone = $true; break }
+    }
+    if ($gone) { Save-Result "ok" "已关闭本次打开的窗口" 0 }
+    # 没消失：大概率是 Edge「关闭含多个标签页的窗口」确认框（同进程、可能独立顶层窗口）
+    $confirmPatterns = @("^(全部关闭|关闭全部|全部关闭并退出|关闭所有选项卡|关闭所有标签页|Close all|Close all tabs)$")
+    foreach ($cp in $confirmPatterns) {
+        $btn = $null
+        try { $btn = Find-ElementByName -processId $winPid -rootEl $root -namePattern $cp -needEnabled $true } catch { }
+        if (-not $btn) { continue }
+        $clicked = $false
+        try { $clicked = Invoke-ClickByUiaPattern $btn $hwnd } catch { }
+        if (-not $clicked) { try { $clicked = Click-ElementHuman $btn $hwnd } catch { } }
+        if ($clicked) {
+            Write-Output ("#click: 关闭确认框「" + $btn.Current.Name + "」")
+            for ($i = 0; $i -lt 12; $i++) {
+                Start-Sleep -Milliseconds 500
+                if (-not [VisibleWinNative]::IsWindow($hwnd)) { $gone = $true; break }
+            }
+        }
+        if ($gone) { break }
+    }
+    if ($gone) { Save-Result "ok" "已关闭本次打开的窗口（已确认多标签页关闭确认框）" 0 }
+    Save-Result "blocked" "窗口仍在：关闭请求已发出但窗口未消失（可能是多标签页关闭确认/页面拦截）" 2
 }
 
 if ($Action -eq "text") {

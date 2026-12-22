@@ -63,8 +63,10 @@ BALANCE = re.compile(r"可用积分\s*[:：]?\s*([\d,]+)")
 SLIDER = re.compile(r"请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证")
 PENDING = "待领取"
 CLAIM_BTN = r"^领取积分$|^立即领取$|^领取$"
-# 打开页面前是否已经有同标题窗口：有就是主人/上一轮留下的，收尾绝不关它
+# 打开页面前是否已经有同标题窗口；它是不是本自动化 profile 的窗口（命令行带
+# --user-data-dir=<PROFILE>）。主人自己浏览器的同名窗口收尾绝不关。
 _had_window = False
+_had_window_ours = False
 
 
 def log(msg: str) -> None:
@@ -149,11 +151,23 @@ def click(pattern: str, expect: str, expect_seconds: int = 15,
 
 
 def main() -> int:
-    global _had_window
-    # 先看有没有同标题窗口：有就说明浏览器本来就开着（主人的/上一轮的），收尾不能关
-    _had_window = visible_input.read(
-        process=BROWSER_PROC, title=TITLE, wait=1, label="网页")[0]
-    proc = open_page()
+    global _had_window, _had_window_ours
+    # 先看有没有同标题窗口：有就复用，不再新开窗口。要新开就先清掉 profile 的会话
+    # 恢复数据（2026-12-22，同 MonkeyCode：Edge 会恢复上次的旧标签越堆越多）。
+    ok, _detail, payload = visible_input.read(
+        process=BROWSER_PROC, title=TITLE, wait=1, label="网页")
+    _had_window = ok
+    _had_window_ours = False
+    if ok:
+        pid = visible_input.window_pid(payload)
+        _had_window_ours = visible_input.process_belongs_to_profile(pid, PROFILE)
+        log("检测到已打开的小浣熊窗口，直接复用（不再新开窗口/标签）"
+            + ("（自动化 profile，收尾会关）" if _had_window_ours else "（不是自动化 profile，收尾保留）"))
+    if _had_window:
+        proc = None
+    else:
+        visible_input.clear_restore_session(PROFILE)
+        proc = open_page()
 
     text, names = wait_for_page()
     if not text and not names:
@@ -228,14 +242,16 @@ def main() -> int:
 
 
 def _cleanup(proc: subprocess.Popen | None) -> None:
-    """只关本轮自己打开的窗口；打开前就存在的窗口（主人的浏览器）绝不关。
+    """收尾关掉窗口：无论签到成功还是失败，自动化窗口都不留在桌面。
 
-    Edge 会把启动参数转交给真正的浏览器进程（Popen 拿到的 pid 随即退出），所以按
-    「窗口」收尾（CloseMainWindow，等同点关闭按钮），不按映像名批量杀进程。
+    只关「本轮自己打开的」或「本自动化 profile 的残留」窗口；主人自己浏览器里
+    的同标题窗口（命令行没有我们的 --user-data-dir）绝不关。Edge 会把启动参数
+    转交给真正的浏览器进程（Popen 拿到的 pid 随即退出），所以按「窗口」收尾
+    （CloseMainWindow，等同点关闭按钮），不按映像名批量杀进程。
     """
     del proc
-    if _had_window:
-        log("打开前已有同标题窗口，保留不动")
+    if _had_window and not _had_window_ours:
+        log("打开前已有同标题窗口（不是自动化 profile 的窗口），保留不动")
         return
     # PowerShell 偶发启动失败（实测 rc=-1、无输出），重试一次即可
     for attempt in (1, 2):

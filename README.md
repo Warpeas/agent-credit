@@ -510,6 +510,21 @@ credit checkin --hold 30  :: 跑完停留 30 秒再关窗口（手动排查时�
   `logs\ps1_<name>.log`，父进程 tail 出来
 - 输出统一 UTF-8（子进程吐 GBK 也能正确解码），中文不会再变问号
 
+### 每日分级档案 `logs/daily/<日期>/`（2026-12-22 新增）
+
+每天一个文件夹，由粗到细四级，排查时翻一层就知道当天发生了什么
+（`agent_credit/journal.py` 在 checkin / 对账 / 看板落盘时自动写入）：
+
+| 目录 | 内容 |
+|---|---|
+| `1-签到结果/` | `result.md`（按成功/待处理/跳过的一页汇总）、`result.json` |
+| `2-台账/` | `ledger.json` 快照、`ledger-delta.json`（当日入账 + 各账户余额）、`board.md` |
+| `3-运行流程/` | `flow.md` / `flow.jsonl`（步骤流水：账户结果、对账、看板）、`chain.log`（链路阶段心跳） |
+| `4-日志/` | `checkin.log`（= `logs/checkin_YYYY-MM-DD.log` 的当日副本） |
+
+旧路径（`logs/checkin_last.json`、`logs/chain_state.json`、`logs/board/`）照旧保留，
+计划任务 / 重试脚本不用改；档案写失败只被吞掉，不影响签到本身。
+
 ## Agent 技能
 
 技能文件：`skill/SKILL.md`。已安装到用户技能目录后，对话里说「今天签到」「这个任务用哪个」即可。

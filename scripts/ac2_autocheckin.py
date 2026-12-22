@@ -12,7 +12,8 @@ popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不
   4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
 输出 logs/ac2_autocheckin_last.json；退出码：0 已领/已在跑/已启动；2 不确定；
 3 让位；1 未安装/启动失败（detail 里写明已尝试的路径）。
-停用由 checkin-plan.yaml 决定（autoclaw 一条覆盖 1.0 与 2.0），每次运行现读。
+停用由 checkin-plan.yaml 的 autoclaw2 计划项决定（2026-12-22 起 1.0/2.0 拆开控制：
+1.0 已下线由 autoclaw 停用，2.0 自动领取只看 autoclaw2），每次运行现读。
 
 2026-12-19 判据修订（本机实测）：这版 2.6.x 客户端**不再把签到状态写进本地
 localStorage**——%APPDATA%\\AutoClaw-official 全目录（含 Partitions 分区 leveldb
@@ -244,7 +245,7 @@ def kill_tree(pid: int) -> None:
 
 
 def plan_blocked_reason() -> str:
-    """checkin-plan.yaml 是否停用 autoclaw（1.0 与 2.0 共用这一条）。
+    """checkin-plan.yaml 是否停用 AutoClaw 2.0（计划项 id=autoclaw2）。
 
     计划自 2026-12-19 起是唯一的停用机制（旧的 logs\\ac2_autocheckin_off.txt
     临时开关已收回）：每次运行现读，读不到就按启用处理，绝不因为计划文件
@@ -253,7 +254,7 @@ def plan_blocked_reason() -> str:
     try:
         sys.path.insert(0, str(ROOT))
         from agent_credit import plan
-        return plan.blocked_reason("autoclaw") or ""
+        return plan.blocked_reason("autoclaw2") or ""
     except Exception as exc:  # noqa: BLE001 - 计划读不到不阻断正常签到
         log(f"checkin-plan unavailable: {exc}")
         return ""

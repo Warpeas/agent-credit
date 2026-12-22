@@ -158,7 +158,7 @@ def snapshot(on: date | None = None, now: datetime | None = None) -> dict[str, A
         blocked = blocked_reason(aid, on, now)
         rows.append({
             "id": aid,
-            "name": aid,
+            "name": str(e.get("name") or aid),
             "state": _state(blocked),
             "detail": blocked or "",
             "order": e.get("order"),

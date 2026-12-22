@@ -3,7 +3,9 @@
 # 「怎么签」（claim_policy / claim_mode / 脚本 / 路径 / 额度口径）仍写在 catalog.yaml。
 #
 # 字段（按账户一条）：
-#   id            账户 id（catalog.yaml 里的 id；AutoClaw 1.0 与 2.0 共用 autoclaw）
+#   id            账户 id（catalog.yaml 里的 id；另有两个只给链路步骤用的计划项：
+#                 autoclaw2 = AutoClaw 2.0 自动领取 + 积分明细采集）
+#   name          计划项显示名（catalog 外的计划项用；catalog 内的账户不用写）
 #   enabled       false = 长期停用（等价于没有日期的停用）；缺省 true
 #   disabled_from 停用起始日（含当天），YYYY-MM-DD
 #   disabled_to   停用结束日（含当天），YYYY-MM-DD；只写 from = 从那天起一直停用
@@ -19,23 +21,30 @@
 #      该账户今天「今日停用」：不启动客户端、不点击，对账/明细采集也一并跳过
 #      （避免任何路径顺带拉起客户端）。checkin 汇总与看板显示「今日停用」，
 #      不是 pending/failed，也不会进每小时 UI 重试队列。
-#   3. AutoClaw 1.0（桌面签到）与 2.0（ac2 自动领取 / 明细采集）共用 autoclaw：
-#      停 autoclaw = 两条客户端路线一起停；明天恢复也只改这一条。
+#   3. AutoClaw 两套签到**分开控制**（2026-12-22 起）：
+#        autoclaw  = 1.0 桌面签到（已下线，保持停用）+ 对账入口
+#        autoclaw2 = 2.0 自动领取（ac2_autocheckin.py）与 2.0 积分明细采集
+#                    （autoclaw_credits_ui_capture2.py）——只写在本文件的计划项，
+#                    不在 catalog 账户表里，checkin 不会把它当账户去签。
+#      停 2.0 只改 autoclaw2；1.0 被停用时，autoclaw 的对账仍跟随 autoclaw2 启用。
 #   4. 时间窗外不启动客户端，汇总显示「不在时间窗」。
 #
 # 自检：python credit.py checkin --list          （人读：今天谁会签、谁停用、为什么）
 #       python credit.py checkin --list --json   （脚本 / _daily_chain 读同一份结论）
-#
-# 恢复 AutoClaw（例：明天）：把下面 disabled_to 改成过去的日期，或者删掉
-# disabled_from / disabled_to 两行、整条注释掉——只改这一处。
 accounts:
   - id: minimax
     # 2026-12-19：claim 刚补桌面参数与签名，外部命令失败（非空转）时多试一次。
     retry: 1
   - id: autoclaw
-    # 2026-12-21：1.20.0 的活动页已经没有签到入口（连续两轮「导航 0 次、滚动 0 次」），
-    # 继续留在必签清单只会每天产一条假 pending。AutoClaw 2.0 是「打开客户端即自动领取」，
-    # 不需要脚本点击，所以这里长期停用（enabled: false），2.0 由主人打开客户端完成。
+    # 2026-12-19 实测：1.20.0 活动页只剩「近期活动 / 使用灵感」，没有「每日签到」入口；
+    # 2026-12-21：签到脚本按图判 skip 后，继续把它放在必签清单只是白拉一次 1.0 客户端。
+    # 所以 1.0 长期停用（enabled: false）；2.0 仍可签（打开即自动领取），改由 autoclaw2 管。
     # 恢复 1.0 路线：删掉 enabled/reason，改成 disabled_from~disabled_to 观察即可。
     enabled: false
-    reason: "AutoClaw 1.0 活动已下线无签到入口；2.0 打开即自动领取，不再走自动点击"
+    reason: "AutoClaw 1.0 活动页已无签到入口（保持停用）；2.0 自动领取走 autoclaw2"
+  - id: autoclaw2
+    name: "AutoClaw 2.0 自动领取"
+    # 2026-12-22：主人确认 1.0 停了但 2.0 打开客户端仍发积分（当天手工打开即到账）。
+    # _daily_chain.ps1 的 ac2 自动领取、积分明细采集，ac2_autocheckin.py 自身、以及
+    # autoclaw 的每日对账都以这一条为准（缺省启用）。要暂停 2.0 时把 enabled 改 false。
+    enabled: true

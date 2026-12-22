@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import interaction
+from . import journal
 from . import ledger
 from . import plan as plan_mod
 from . import trace
@@ -232,6 +233,7 @@ def checkin(
     results: list[CheckinResult] = []
     trace.init()
     trace.note(f"开始签到 {on.isoformat()}，共 {len(targets)} 个账户")
+    journal.flow("checkin_start", on=on, only=only, targets=len(targets))
 
     shared_ui_idle: bool | None = None
     ui_yielded = False
@@ -496,6 +498,10 @@ def checkin(
     if any(r.status == "ok" for r in results):
         os.environ["AGENT_CREDIT_CLAIM_AFTER"] = str(time.time())
     sync_results = sync(only=only, data=data, on=on)
+    for s in sync_results:
+        journal.flow("sync", on=on, id=s.get("account_id"), ok=bool(s.get("ok")),
+                     deferred=bool(s.get("deferred")),
+                     detail=str(s.get("detail") or "")[:200])
     sync_deferred = {s["account_id"] for s in sync_results if s.get("deferred")}
     for r in results:
         if r.account_id in sync_deferred:
@@ -510,6 +516,7 @@ def checkin(
     trace.note("台账已写回 " + str(ledger.LEDGER_PATH))
     _refresh_board(data, on)
     _write_last_results(results, on, only)
+    journal.finish_checkin(on)
     return results, data
 
 
@@ -543,6 +550,8 @@ def _write_last_results(
             json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except Exception as exc:
         trace.note(f"签到结果快照写入失败：{exc}")
+    # 每日档案 1-签到结果（result.json / result.md + 结果事件进流程流水）
+    journal.write_result(on, results, only=only)
 
 
 def _refresh_board(data: dict[str, Any], on: date) -> None:
@@ -556,6 +565,7 @@ def _refresh_board(data: dict[str, Any], on: date) -> None:
     try:
         paths = board.write(board.build(data=data, on=on))
         trace.note(f"积分看板已刷新 {paths['markdown']}")
+        journal.flow("board_refreshed", on=on, path=str(paths["markdown"]))
     except Exception as exc:  # 看板失败不牵连签到
         trace.note(f"看板刷新失败：{exc}")
 
@@ -815,6 +825,12 @@ def sync(
         # 今日停用/时间窗外的账户连对账也跳过：credits_command 可能内部冷启动
         # 客户端（AutoClaw 就是），停用日不该有任何拉起动作。
         plan_reason = plan_mod.blocked_reason(acc["id"], on)
+        if plan_reason and acc["id"] == "autoclaw":
+            # 2026-12-22：AutoClaw 1.0 已下线停用，但 2.0 还能签。1.0 与 2.0 共用
+            # 同一个台账 / 明细来源（autoclaw_credits_ui_capture2.py，采集 2.0 页），
+            # 所以 autoclaw 停用（1.0）时，对账跟 autoclaw2 计划项走。
+            if not plan_mod.blocked_reason("autoclaw2", on):
+                plan_reason = None
         if plan_reason:
             trace.note(f"{acc['name']} 对账跳过：{plan_reason}", label=acc["id"])
             continue

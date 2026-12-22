@@ -52,6 +52,8 @@ def _chain_state_line() -> str | None:
         "checkin": "签到中", "waiting_idle": "等待键鼠空闲",
         "running_ui": "UI 签到执行中", "resume": "续跑 UI 账户",
         "sync": "对账中", "deferred": "已让位", "done": "本轮已结束",
+        "ac2_checkin": "AutoClaw 2.0 自动领取中", "ac2_retry": "AutoClaw 2.0 让位，稍后重试",
+        "board": "收尾刷新看板", "scoped": "定向重跑",
     }.get(st.get("phase"), str(st.get("phase") or "运行中"))
     note = str(st.get("note") or "").strip()
     tail = f"（{note}）" if note else ""

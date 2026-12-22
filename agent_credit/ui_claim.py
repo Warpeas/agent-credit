@@ -653,11 +653,12 @@ def _claim_qodercn() -> tuple[bool, str]:
                 timeout=150, process_name=QODERCN_PROCESS, exe_path=exe_path,
                 extra_args=["-Usage", "-IdleWaitSec", "0", "-WindowWaitSec", "20"])
             detail += "；已点开「我的用量」" if usage_ok else f"；用量面板未打开（{usage_detail}）"
-    # 本次冷启动的实例签成功就关掉（与 Trae/LobsterAI/MonkeyCode 一致）；
-    # pending/failed 时保留窗口，方便主人接手手动点启动弹窗。
+    # 本次冷启动/接管的实例收尾都关掉（与 Trae/LobsterAI/MonkeyCode 一致）；
+    # 2026-12-22 主人定调：失败也照常收尾，无人值守跑完桌面不该堆着客户端——
+    # 诊断信息已落在 qodercn_claim.json / 当日日志，不需要把窗口留在桌面上。
     # 2026-11-13：首轮 pending、下一轮复用同一实例时也要能收尾，否则窗口
     # 会一直挂在桌面上；归属以启动标记为准，不靠「本轮是否新拉起」。
-    if ok and owned_by_us:
+    if owned_by_us:
         launched = _proc_pids([QODERCN_PROCESS])
         if launched_by_us:
             launched -= pids_before
@@ -736,7 +737,8 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
     # （主人开着的实例绝不碰）。此前这条路线签完没有任何收尾——launch 拉起的
     # 客户端会一直赖在桌面；ps1 侧 Close-OwnInstance 只清理「a11y 自愈重启」
     # 拉起的实例（restartedProcId=-1 时一律不杀），冷启动场景无人善后。
-    # 现与 Qoder/Trae/LobsterAI/MonkeyCode 的收尾约定对齐：成功即关。
+    # 现与 Qoder/Trae/LobsterAI/MonkeyCode 的收尾约定对齐：收尾就关。
+    # 2026-12-22 主人定调：失败（pending/failed）也照常关掉，别把客户端留在桌面。
     pids_before = _proc_pids(recipe["process"])
     if not _has_main_window(recipe["process"]):
         launch("xiaohuanxiong")
@@ -749,19 +751,24 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
         "-ProcessMatch", "|".join(recipe["process"]),
         "-ExpectedAmount", "300", "-WaitSeconds", "45",
     ]
-    rc, _ = trace.stream(cmd, label="xiaohuanxiong_details", timeout=90, cwd=str(ROOT))
-    if rc is None:
-        return False, "小浣熊积分详情核对超时"
-    ok, detail = _read_result(result_path)
-    if ok and launched:
+    def _finish(detail: str) -> str:
+        """收尾：本次 launch() 拉起的实例，无论核对结果如何都关掉。"""
+        if not launched:
+            return detail
         fresh = _proc_pids(recipe["process"]) - pids_before
         if fresh:
             _kill_tree(fresh)
-            detail += "；已关闭本次启动的客户端"
-        else:
-            # 差集为空=ps1 自愈场景已自行清理，或枚举失败。绝不按映像名兜底
-            # （会误杀宿主 Box-Agent 的常驻 MCP 服务与主人在用的实例）。
-            trace.note("小浣熊收尾：差集为空（ps1 已自清或枚举失败），跳过")
+            return detail + "；已关闭本次启动的客户端"
+        # 差集为空=ps1 自愈场景已自行清理，或枚举失败。绝不按映像名兜底
+        # （会误杀宿主 Box-Agent 的常驻 MCP 服务与主人在用的实例）。
+        trace.note("小浣熊收尾：差集为空（ps1 已自清或枚举失败），跳过")
+        return detail
+
+    rc, _ = trace.stream(cmd, label="xiaohuanxiong_details", timeout=90, cwd=str(ROOT))
+    if rc is None:
+        return False, _finish("小浣熊积分详情核对超时")
+    ok, detail = _read_result(result_path)
+    detail = _finish(detail)
     return ok, (f"已启动客户端；{detail}" if launched else detail)
 
 

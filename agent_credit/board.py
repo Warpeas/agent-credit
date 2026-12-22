@@ -382,6 +382,13 @@ def write(board: dict[str, Any], out: str | Path | None = None) -> dict[str, Pat
         md_path = BOARD_DIR / f"board-{on}{suffix}.md"
     md_path.parent.mkdir(parents=True, exist_ok=True)
     md_path.write_text(format_markdown(board), encoding="utf-8")
+    if not scope:
+        # 每日档案 2-台账：全量看板的当日副本（单账户视图不覆盖）
+        try:
+            from . import journal
+            journal.keep_board(on, md_path)
+        except Exception:
+            pass
     result = {"markdown": md_path}
     if scope:
         # 单账户视图另存一份 JSON，不碰共享的 data/board.json

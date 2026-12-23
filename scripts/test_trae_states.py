@@ -30,6 +30,7 @@ PS1 = ROOT / "scripts" / "ui_claim_trae.ps1"
 PATTERN_VARS = (
     "RE_GRANTED", "RE_GRANTED2", "RE_OFFER", "RE_ALREADY", "RE_SIGNBTN",
     "RE_CARD_OFFER", "RE_CARD_CLAIMED",  # 2026-12-09 新版「每日签到」卡片
+    "RE_CARD_FREE",  # 2026-12-23 免费用户档「免费用户签到得50积分」
 )
 
 # 卡片三态。lines 是 OCR 文本行；granted/offer/already 是 ps1 三个函数的期望返回值。
@@ -66,6 +67,20 @@ SAMPLES = {
         "granted": 0,
         "offer": 0,
         "already": True,
+    },
+    # 2026-12-23：卡片文案改成「免费用户签到得50积分，会员用户签到额外得100积分」，
+    # 免费用户实发 50（客户端签到快照 credits=50）。样本取自当日白天实测 OCR。
+    "新卡片-免费档": {
+        "lines": [
+            "每日签到",
+            "免费用户签到得50积分，会员用户签到额外得100积分",
+            "升级权益",
+            "签到",
+            "Yina免费",
+        ],
+        "granted": 0,
+        "offer": 50,
+        "already": False,
     },
     # 2026-12-09 新卡片：左侧菜单「每日签到」→ 弹出卡片「〖每日签到〕领取 100 积分」。
     # 样本来自当日实测 OCR dump，保留「〖〕」括号识别抖动。
@@ -110,6 +125,27 @@ SIGNBTN_LINES = [
 ]
 SIGNBTN_EXPECT = "签到"
 
+# 2026-12-23：夜间小屏（远程桌面 1024x768，窗口最大化也只有 1040x736）把卡片标题
+# 「每日签到」漏字认成「每日到」。样本取自 logs/ocr_dump_trae.txt 的 00:06:26
+# trae-dailycard-open 帧（(text, x, y)），入口「每日签到」当时在 @57,348。
+NIGHT_WIN_W = 1040
+NIGHT_ENTRY_Y = 348
+NIGHT_CARD_LINES = [
+    ("每日到", 55, 549),
+    ("升级", 72, 639),
+    ("Yina", 62, 695),
+]
+BIG_CARD_LINES = [
+    ("每日签到", 118, 1153),
+    ("免费用户签到得50积分，会员用户签到额外得100积分", 62, 1212),
+]
+NEG_TITLE_LINES = [
+    ("检查今日签到情况", 40, 600),
+    ("配置Trae每日自动签到", 40, 700),
+    ("每日到", 500, 549),          # 不在左 35% 内
+    ("每日到", 55, 900),           # 不在入口行下方 340px 内
+]
+
 
 def load_patterns() -> dict[str, str]:
     src = PS1.read_text(encoding="utf-8-sig")
@@ -132,7 +168,8 @@ def find_granted(lines: list[str], p: dict[str, str]) -> int:
 
 def find_offer(lines: list[str], p: dict[str, str]) -> int:
     for t in lines:
-        m = re.search(p["RE_OFFER"], t) or re.search(p["RE_CARD_OFFER"], t)
+        m = (re.search(p["RE_OFFER"], t) or re.search(p["RE_CARD_OFFER"], t)
+             or re.search(p["RE_CARD_FREE"], t))
         if m:
             return int(m.group(1))
     return 0
@@ -161,6 +198,27 @@ def find_sign_button(lines: list[tuple], entry_y: int, win_w: int, p: dict[str, 
         if best is None or y < best[2]:
             best = (text, x, y, w, h)
     return best
+
+
+def find_card_title(lines: list[tuple], entry_y: int, win_w: int, p: dict[str, str]):
+    """镜像 Invoke-DailyCardClaim 的卡片标题锚：先找完整「每日签到」，再降级短标题。
+
+    降级规则（2026-12-23）：入口行下方 340px 内、左 35% 宽里的「每日签到/每日签/每日到」
+    短行（^每[日曰](签到|签|到)$）也认作卡片标题。
+    """
+    for text, x, y in lines:
+        if "每日签到" in text:
+            return (text, x, y)
+    x_max = int(win_w * 0.35)
+    for text, x, y in lines:
+        if x >= x_max:
+            continue
+        if y < entry_y - 40 or y > entry_y + 340:
+            continue
+        t = re.sub(r"\s+", "", text)
+        if re.match(r"^每[日曰](签到|签|到)$", t):
+            return (text, x, y)
+    return None
 
 
 def main() -> int:
@@ -192,6 +250,19 @@ def main() -> int:
     failed += 0 if ok else 1
     print()
     print(f"按钮定位: 命中={got_btn!r} 期望={SIGNBTN_EXPECT!r}  {'ok' if ok else 'FAIL'}")
+
+    # 卡片标题锚（含 2026-12-23 小屏 OCR 降级）
+    anchor_cases = [
+        ("夜间小屏-漏字", NIGHT_CARD_LINES, NIGHT_ENTRY_Y, NIGHT_WIN_W, ("每日到", 55, 549)),
+        ("大窗-完整", BIG_CARD_LINES, 1153, 2280, ("每日签到", 118, 1153)),
+        ("负例-长句/越界", NEG_TITLE_LINES, NIGHT_ENTRY_Y, NIGHT_WIN_W, None),
+    ]
+    print()
+    for name, lines, ey, ww, want in anchor_cases:
+        got = find_card_title(lines, ey, ww, p)
+        ok = got == want
+        failed += 0 if ok else 1
+        print(f"卡片标题锚 {name:<12} 命中={got!r} 期望={want!r}  {'ok' if ok else 'FAIL'}")
 
     print()
     print("FAIL count =", failed)

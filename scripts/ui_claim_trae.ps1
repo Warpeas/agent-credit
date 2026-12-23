@@ -997,6 +997,26 @@ function Find-Balance($lines) {
         }
         if ($val -gt 0) { return $val }
     }
+    # 2026-12-23：夜间小屏（远程桌面 1024x768，窗口 1040x736）上 OCR 把余额的千分位
+    # 逗号读丢——菜单里的余额被认成裸数字「1650」（@264,266，和账户名「Yina」同一行），
+    # 千分位正则匹配不到就返回 -1，到账复核彻底没据可依（当夜卡片路线就卡在这）。
+    # 降级判据：**与账户名同一行**的 3~6 位裸数字才算余额，行锚（Yina / 用户N）把
+    # 聊天正文、卡片里「免费用户签到得50积分…100」这类裸数字挡在外面。
+    foreach ($name in $lines) {
+        if (-not $name.text) { continue }
+        if ($name.x -ge $xMax) { continue }
+        if ($name.text.Length -gt 20) { continue }
+        if ($name.text -notmatch 'Yina|用户\s*\d+') { continue }
+        foreach ($l in $lines) {
+            if (-not $l.text) { continue }
+            if ($l.x -ge $xMax -or $l.x -le $name.x) { continue }
+            if ([Math]::Abs([int]$l.y - [int]$name.y) -gt 25) { continue }
+            $t = $l.text -replace '\s', ''
+            if ($t -notmatch '^\d{3,6}$') { continue }
+            $v = 0
+            if ([int]::TryParse($t, [ref]$v) -and $v -gt 0) { return $v }
+        }
+    }
     return -1
 }
 
@@ -1745,11 +1765,26 @@ function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
         }
     }
     if (-not $card) {
+        # 2026-12-23：夜间小屏（远程桌面 1024x768，窗口最大化也只有 1040x736）OCR 把
+        # 卡片标题「每日签到」漏字认成「每日到」（@55,549），整页找不到完整「每日签到」。
+        # 降级锚点：入口行下方 340px 内、左 35% 宽里的 3~4 字短标题「每日签到/每日签/每日到」
+        # （侧栏任务名都是长句，短标题行匹配不到它们）。
+        $eY = [int]$entry.y
+        $xMaxT = [int]($winW * 0.35)
+        foreach ($l in $cardLines) {
+            if (-not $l.text) { continue }
+            if ($l.x -ge $xMaxT) { continue }
+            if ($l.y -lt ($eY - 40) -or $l.y -gt ($eY + 340)) { continue }
+            $t = $l.text -replace '\s', ''
+            if ($t -match '^每[日曰](签到|签|到)$') { $card = $l; break }
+        }
+    }
+    if (-not $card) {
         return New-TraeClaimResult 'pending' '点「每日签到」后未出现签到卡片标题，无法继续（新卡片路线）'
     }
     $cardY = $card.y
     $offer = Find-OfferAmount $cardLines
-    [void](Log ("step: [" + $tag + "] 卡片已弹出 titleY=" + $cardY + " offer=" + $offer + " bal0=" + $b0))
+    [void](Log ("step: [" + $tag + "] 卡片已弹出 titleY=" + $cardY + " offer=" + $offer + " bal0=" + $bal0))
 
     # 3) 先 OCR 定位「签到」短词；失败再像素扫描。
     #    2026-12-11 实测：卡片正文「会员专享模型折扣…」的深色字被像素扫描当成
@@ -1802,14 +1837,17 @@ function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
             }
         }
         $b1 = Find-Balance $after
-        if ($offer -gt 0 -and $b1 -ge 0 -and $b0 -ge 0 -and $b1 -gt $b0) {
-            return New-TraeClaimResult 'ok' ("签到成功（余额 $b0 -> $b1）[granted] " + ($b1 - $b0)) ($b1 - $b0)
+        # 2026-12-23：本函数参数名是 $bal0，旧代码写成 $b0（未定义 → $null），
+        # "$b0 -ge 0" 恒 False，余额差复核分支从来没生效过。顺手去掉 offer>0 的前置：
+        # 降级锚点下额度行 OCR 认花（$offer=0），但余额差本身就是实发额（主路线同口径）。
+        if ($b1 -ge 0 -and $bal0 -ge 0 -and $b1 -gt $bal0) {
+            return New-TraeClaimResult 'ok' ("签到成功（余额 $bal0 -> $b1）[granted] " + ($b1 - $bal0)) ($b1 - $bal0)
         }
         # 4b) 卡片反馈可能一闪而过；重开账户菜单读余额（2026-12-11 新增）。
         if ($i -ge 2) {
             $b2 = Get-AccountMenuBalance
-            if ($b2 -ge 0 -and $b0 -ge 0 -and $b2 -gt $b0) {
-                return New-TraeClaimResult 'ok' ("签到成功（重开菜单：$b0 -> $b2）[granted] " + ($b2 - $b0)) ($b2 - $b0)
+            if ($b2 -ge 0 -and $bal0 -ge 0 -and $b2 -gt $bal0) {
+                return New-TraeClaimResult 'ok' ("签到成功（重开菜单：$bal0 -> $b2）[granted] " + ($b2 - $bal0)) ($b2 - $bal0)
             }
         }
     }
@@ -1826,10 +1864,11 @@ function Get-AccountMenuBalance {
         Start-Sleep -Seconds 2
         $ls = @(Get-OcrLines)
         Dump-Ocr $ls ("trae-balance-menu-" + $k)
-        if (Test-MenuOpen $ls) {
-            $b = Find-Balance $ls
-            if ($b -ge 0) { return $b }
-        }
+        # 2026-12-23：不再拿 Test-MenuOpen 当闸门——夜间小屏上菜单里的「报告问题」被
+        # OCR 认成「报告河题」，闸门恒 false，余额攒不到。Find-Balance 自带「账户名
+        # 同行裸数字」的严锚（见 Find-Balance 注释），直接读。
+        $b = Find-Balance $ls
+        if ($b -ge 0) { return $b }
     }
     return -1
 }

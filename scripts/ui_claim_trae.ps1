@@ -1021,6 +1021,8 @@ $RE_GRANTED2 = '获\s*得\s*(\d+)\s*积分'
 $RE_OFFER    = '每日领\s*(\d+)\s*积分'
 # 2026-12-09 新卡片：标题「〖每日签到〕领取 100 积分」（积分数字在「领取」后）
 $RE_CARD_OFFER   = '每日签到.{0,4}领\s*取\s*(\d+)\s*积分'
+# 2026-12-23 新卡片文案：「免费用户签到得50积分，会员用户签到额外得100积分」
+$RE_CARD_FREE    = '免费用户签到得\s*(\d+)\s*积分'
 $RE_CARD_CLAIMED = '^\s*已\s*领\s*取\s*$'
 $RE_ALREADY  = '升级会员立即获得|立即升级'
 $RE_SIGNBTN  = '^签到$'
@@ -1051,6 +1053,7 @@ function Find-OfferAmount($lines) {
         if (-not $l.text) { continue }
         $m = [regex]::Match($l.text, $RE_OFFER)
         if (-not $m.Success) { $m = [regex]::Match($l.text, $RE_CARD_OFFER) }
+        if (-not $m.Success) { $m = [regex]::Match($l.text, $RE_CARD_FREE) }
         if ($m.Success) {
             $v = 0
             if ([int]::TryParse($m.Groups[1].Value, [ref]$v)) { return $v }
@@ -1794,7 +1797,7 @@ function Invoke-DailyCardClaim($lines, $entry, [int]$W, [int]$H, [int]$bal0) {
         }
         foreach ($l in $after) {
             if ($l.text -match $RE_CARD_CLAIMED) {
-                $amt = if ($offer -gt 0) { $offer } else { 100 }
+                $amt = if ($offer -gt 0) { $offer } else { 50 }
                 return New-TraeClaimResult 'ok' ("签到成功（按钮变「已领取」）[granted] " + $amt) $amt
             }
         }

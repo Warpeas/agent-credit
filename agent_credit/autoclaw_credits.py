@@ -158,16 +158,29 @@ def parse_balance(frames: list[dict]) -> int | None:
         if not anchor:
             continue
         # 新版数字在标题上方（1,200 @ y480，标题 @ y515），旧版在下方；
-        # 允许上下各 150px，取最近的一个数字。
-        cands = [ln for ln in lines
-                 if anchor["y"] - 150 < ln["y"] < anchor["y"] + 170
-                 and ln["x"] < anchor["x"] + 400
-                 and RE_AMOUNT.match(ln["text"].strip())]
+        # 允许上下各 150px，取**离标题最近**的一个数字。
+        # 2026-12-23：原来按 y 升序取第一个——左侧栏图标处的 OCR 噪声「0」
+        # （@83,589 与 @516,509，同样是纯数字）会排在真余额「2，200」
+        # (@743,550 227x82) 前面，余额被解析成 0，FIFO 把全部条目判成已用光。
+        # 余额是这张卡片上字号最大的那个数字，所以改为「面积最大优先，同面积取
+        # 离标题最近的」。
+        cands = []
+        for ln in lines:
+            if not (anchor["y"] - 150 < ln["y"] < anchor["y"] + 170):
+                continue
+            if ln["x"] >= anchor["x"] + 400:
+                continue
+            m = RE_AMOUNT.match(ln["text"].strip())
+            if not m:
+                continue
+            v = _to_int(m.group(1))
+            if v is None:
+                continue
+            cands.append((-((ln.get("w") or 0) * (ln.get("h") or 0)),
+                          abs(ln["y"] - anchor["y"]), v))
         if cands:
-            cands.sort(key=lambda ln: ln["y"])
-            v = _to_int(RE_AMOUNT.match(cands[0]["text"].strip()).group(1))
-            if v is not None:
-                return v
+            cands.sort()
+            return cands[0][2]
     return None
 
 
@@ -180,8 +193,11 @@ def parse_entries(frames: list[dict]) -> tuple[list[dict], list[str]]:
             # 2026-12-12 AutoClaw2 明细行格式：「已使用N．到期时间YYYY/MM/DD HH:MM:SS」，
             # 右侧另有「剩余M」。发放额 = 已使用 + 剩余；有效期实测 7 天，用到期时间倒推发放日。
             norm = e["text"].replace("／", "/").replace("：", ":").replace("．", ".")
+            # 2026-12-23：OCR 会把「已使用 0」中间的空白认成一个杂字（「已使用》0」，
+            # 两帧都出现）→ 原来的 \s* 匹配不上，整条 12-21 / 12-23 第二笔被跳过。
+            # 允许「已使用」与数字之间至多 3 个非数字杂字。
             mmeta = re.search(
-                r'已使用\s*([0-9,，]+).*?到期时间\s*(\d{4}/\d{2}/\d{2})\s*(\d{1,2}:\d{2}(?::\d{2})?)?',
+                r'已使用\D{0,3}?([0-9,，]+).*?到期时间\s*(\d{4}/\d{2}/\d{2})\s*(\d{1,2}:\d{2}(?::\d{2})?)?',
                 norm)
             if mmeta:
                 used = _to_int(mmeta.group(1))
@@ -204,7 +220,9 @@ def parse_entries(frames: list[dict]) -> tuple[list[dict], list[str]]:
                         continue
                     if abs(rline["y"] - e["y"]) > 60:
                         continue
-                    mr = re.search(r'剩余\s*([0-9,，]+)', rline["text"])
+                    # 2026-12-23：OCR 把「剩余300」认成「剩宇300」（最后一行的
+                    # 300 包已实测，两个帧都一样）→ 原来只认「剩余」就整条丢掉。
+                    mr = re.search(r'剩[余宇]\s*([0-9,，]+)', rline["text"])
                     if not mr:
                         continue
                     v = _to_int(mr.group(1))

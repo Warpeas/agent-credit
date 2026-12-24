@@ -16,13 +16,22 @@ CASES = [
     ("/api/client-activities/daily_check_in/actions/check_in", False),
     ("https://api.trae.cn/trae/api/v2/ug/checkin_credits/claim", False),
     ("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9eyJhbGciOiJIUzI1NiJ9", True),  # JWT 规则直接命中
+    # 2026-12-25：仓库里的文件名/备份名不是凭据（既有误报）
+    ("data/_ledger_backup_20261024_before_mmbonus_fix.json", False),
+    ("备份 `data/_ledger_backup_20261024_before_mmbonus_f` 里的旧账", False),
+    ("logs/checkin_2026-12-24.log", False),
+    # 反过来：独立的长串、URL 路径里的长串仍然要报（别把真令牌放过）
+    ("A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0", True),
+    ("https://api.trae.cn/api/v1/abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG", True),
 ]
 
 
 def judge(text: str) -> bool:
     for label, pat in LEAK_PATTERNS:
         for m in pat.finditer(text):
-            leak, _ = is_leak(label, m.group(0))
+            before = text[max(0, m.start() - 96):m.start()]
+            after = text[m.end():m.end() + 24]
+            leak, _ = is_leak(label, m.group(0), before, after)
             if leak:
                 return True
     return False

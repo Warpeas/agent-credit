@@ -32,6 +32,18 @@ FILLED_KEYS = ("account_id", "confidence", "checkin", "status", "automation")
 AUTH_SCHEMES = {"Bearer", "Basic", "Cloud-IDE-JWT", "JWT", "Digest", "Token", "OAuth"}
 PLACEHOLDER = "YYYY-MM-DD"
 
+# 文件名/路径字面量不是凭据。备份文件名（如 _ledger_backup_20261024_before_mmbonus_fix.json）
+# 这种下划线串会被「长 base64/hex 串」整条命中，但它是仓库里的文件引用。
+# 只在**紧跟文件扩展名**或**紧接本仓库目录前缀**时排除，避免把 URL 里的真令牌放过。
+FILE_EXT_AFTER = re.compile(
+    r"^\.(?:json|md|py|ya?ml|txt|log|csv|tsv|exe|asar|dat|db|sqlite|zip|ps1|cmd|bat|toml|ini|cfg|conf)\b",
+    re.IGNORECASE)
+# 本仓库里可能出现的目录名（只认这些，api/v1/ 之类 URL 段不算）
+_LOCAL_DIRS = r"data|logs|scripts|research|vendor|docs|config|backup|backups"
+LOCAL_PATH_BEFORE = re.compile(
+    rf"(?:{_LOCAL_DIRS})[/\\][A-Za-z0-9_.\-/]*$", re.IGNORECASE)
+LOCAL_PATH_AT_START = re.compile(rf"^(?:{_LOCAL_DIRS})[/\\]", re.IGNORECASE)
+
 
 def yaml_blocks(text: str) -> list[str]:
     out: list[str] = []
@@ -49,11 +61,13 @@ def yaml_blocks(text: str) -> list[str]:
     return out
 
 
-def is_leak(label: str, snippet: str) -> tuple[bool, str]:
+def is_leak(label: str, snippet: str, before: str = "", after: str = "") -> tuple[bool, str]:
     """判断一个命中片段是不是真凭据。返回 (是否泄露, 要展示的片段)。
 
     宁可误报不要漏报是前提，但纯误报会把「方案名」当凭据，反而让人不看告警。
-    这里只排除三类确定不是凭据的东西：占位符、接口路径/域名、鉴权方案名。
+    这里只排除三类确定不是凭据的东西：占位符、接口路径/域名、鉴权方案名；
+    另外（2026-12-25）排除第四类：仓库里的**文件名/路径字面量**。
+    before/after 是命中位置在原文里的左右文，用来判断它是不是文件名。
     """
     if "<redacted>" in snippet:
         return False, ""
@@ -72,6 +86,15 @@ def is_leak(label: str, snippet: str) -> tuple[bool, str]:
         return True, stripped
 
     if label == "长 base64/hex 串":
+        # 文件名/路径引用：备份文件名 _ledger_backup_20261024_before_mmbonus_fix.json
+        # 这类下划线长串会被 40+ 规则整条命中。判据只看紧邻上下文——
+        # 后面跟着文件扩展名，或前面是本仓库目录（data/ logs/ vendor/ …）→ 是文件引用。
+        # URL 里的真令牌（前面是 api/v1/ 之类）不在白名单里，仍然照报。
+        if FILE_EXT_AFTER.match(after or "") or LOCAL_PATH_BEFORE.search(before or ""):
+            return False, ""
+        # 命中本身就从仓库目录开头（data/…、logs/…）→ 也是路径引用
+        if LOCAL_PATH_AT_START.match(snippet):
+            return False, ""
         # 接口路径与域名不是凭据。/autoclaw-proxy/proxy/autoclaw-task-complete
         # 这类字面量会被 40+ 长度规则整条命中，先按路径分隔符切碎再判：
         # 只有切完还剩 40+ 的单段才可能是真凭据。
@@ -103,7 +126,10 @@ def check_file(path: Path) -> tuple[str, list[str]]:
 
     for label, pat in LEAK_PATTERNS:
         for m in pat.finditer(text):
-            leak, shown = is_leak(label, m.group(0))
+            # 左右文给 is_leak 判「这是不是仓库里的文件名」（见 FILE_EXT_AFTER）。
+            before = text[max(0, m.start() - 96):m.start()]
+            after = text[m.end():m.end() + 24]
+            leak, shown = is_leak(label, m.group(0), before, after)
             if not leak:
                 continue
             problems.append(f"疑似{label}明文: {shown[:40]}")

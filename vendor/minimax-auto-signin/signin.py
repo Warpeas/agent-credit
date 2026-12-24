@@ -20,6 +20,22 @@ token 不进命令行、不进日志、不进输出（打印时一律 <redacted>
     但静默丢弃。现在 auto 的 claim 按桌面端方式签名发送；若明细复核仍是
     missing，再自动调用 scripts/ui_claim_minimax_uia.ps1（UIA 直接 Invoke
     界面「签到得 400」，不抢前台/不动鼠标），并用 /credit/details 复核后入账。
+
+2026-12-24 修订「桌面请求形状漂移 → 回执成功但静默丢单」：
+    今天的领取连发三次都拿到 HTTP 200 + claim_result=1 + claim_id，
+    但服务端 status 仍显示当天 Claimable(2)、credit/details 没有当日条目——
+    请求被静默丢弃（和 12-17/18 同类）。拿客户端 api 日志里真实的 signin 请求
+    逐字段比对后修了这几处：
+      - host 改用客户端真实的 code.minimax.cn（agent.minimax.cn 读接口正常，
+        但领取按客户端形状才被受理）；
+      - timezone_offset 是**秒**（客户端 -60*getTimezoneOffset()，UTC+8=28800），
+        旧代码误传 480；
+      - unix 秒对齐，且 yy 里的 md5(String(now)) 用同一个 now
+        （旧代码 unix 传完整毫秒、签名用截断值，服务端复算对不上）；
+      - 补齐 device_memory / screen_width / screen_height（客户端每次都带，
+        屏幕尺寸用 DIP，不是物理像素）；
+      - device_id 改成会话级（客户端每次启动换新的）。
+    修正后同一形状一次到账：12-24 发放 400、到期 2027-01-23（30 天）。
 """
 from __future__ import annotations
 
@@ -27,6 +43,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -37,7 +54,26 @@ import urllib.request
 from hashlib import md5
 from pathlib import Path
 
+# JS encodeURIComponent 的安全字符集（比 Python quote(safe='') 多留 ! * ' ( )）。
+_JS_SAFE = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+               "0123456789-_.!~*'()")
+
+
+def _js_encode_uri_component(s: str) -> str:
+    out = []
+    for ch in s:
+        if ch in _JS_SAFE:
+            out.append(ch)
+        else:
+            for b in ch.encode("utf-8"):
+                out.append(f"%{b:02X}")
+    return "".join(out)
+
 HOST = "https://agent.minimax.cn"
+# 2026-12-24：客户端真实走的是 code.minimax.cn（VITE_BUSINESS_ORIGIN）。
+# agent.minimax.cn 读接口正常，但领取请求要按客户端的 host + 桌面参数形状发才被真正受理
+# （2026-12-24 实测：原形状连发三次都是「回执 ok 但不落账」，换形状后一次到账）。
+CLIENT_HOST = "https://code.minimax.cn"
 AUTH_FILE = Path.home() / ".minimax" / "auth" / "prod" / "cn" / "mcode-public" / "auth.json"
 # 官方 OAuth2 端点（从 app.asar 逆向：MCODE_OAUTH_CLIENT_ID / resolveMCodeOAuthEndpointConfig）。
 # accessToken 实测有效期很短——客户端在跑时 generation 每 ~7 分钟就 +1，
@@ -236,20 +272,85 @@ def _desktop_profile() -> dict:
         version = str(st.get("appVersion") or version)
     except (OSError, ValueError):
         pass
-    return {"uuid": uuid, "device_id": device_id,
+    return {"uuid": uuid,
+            "device_id": _session_device_id() or device_id
+                         or str(random.randint(10_000_000, 99_999_999)),
             "real_user_id": real_user_id, "version": version}
 
 
-def _desktop_params(profile: dict) -> dict:
-    """按 app.asar 里的 key 顺序构造 query 参数（client 由拦截器最后追加）。"""
-    ms = int(time.time() * 1000)
+def _screen_dip() -> tuple[int, int]:
+    """屏幕尺寸（DIP，和客户端 screen.width/height 同一口径）。
+
+    客户端在 4K + 250% 缩放下报的是 1536x864，不是物理像素 3840x2160；
+    用物理像素会让请求和客户端的形状对不上。
+    """
+    try:
+        user32 = ctypes.windll.user32
+        w, h = int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+        try:
+            dpi = int(user32.GetDpiForSystem())
+        except Exception:  # noqa: BLE001
+            dpi = 96
+        if dpi > 0:
+            w, h = int(w * 96 / dpi), int(h * 96 / dpi)
+        if w > 0 and h > 0:
+            return w, h
+    except Exception:  # noqa: BLE001
+        pass
+    return 1536, 864
+
+
+def _session_device_id() -> str:
+    """会话级 device_id：客户端每次启动用 sessionStorage 随机一个（8 位数字）。
+
+    优先复用客户端最近一次真实请求里的 device_id（本机 app 日志里是明文），
+    读不到就自己随机一个同规格的值。
+    """
+    try:
+        log_dir = APP_DATA / "logs"
+        files = sorted(log_dir.glob("api-*.log"), key=lambda p: p.stat().st_mtime,
+                       reverse=True)
+        for f in files[:2]:
+            try:
+                raw = f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            last = None
+            for line in raw.splitlines():
+                if "/minimax-cloud/api/v1/signin/status" in line:
+                    last = line
+            if not last:
+                continue
+            m = re.search(r"[?&]device_id=([^&\s\"]*)", last)
+            if m and m.group(1):
+                return m.group(1)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _desktop_params(profile: dict, now_ms: int | None = None) -> dict:
+    """按 app.asar 里的 key 顺序构造 query 参数（client 由拦截器最后追加）。
+
+    2026-12-24 修正（今天三次「回执成功但不到账」的根因，逐条对齐客户端实测请求）：
+      - unix 秒对齐（客户端一律以 000 结尾），且 yy 里的 md5(String(now)) 用同一个值；
+        旧写法 unix 传完整毫秒、签名却用截断后的值，服务端复算对不上就静默丢弃。
+      - timezone_offset 是**秒**（客户端 -60*getTimezoneOffset()，UTC+8 → 28800），
+        旧代码误传 480（把秒当分钟算）。
+      - 补齐 device_memory / screen_width / screen_height：客户端每次都带。
+      - device_id 改成会话级随机值（客户端 sessionStorage 每次启动换新的）。
+    """
+    ms = int(time.time()) * 1000 if now_ms is None else int(now_ms)
+    width, height = _screen_dip()
+    tz_offset = int(-(time.altzone if (time.daylight and time.localtime().tm_isdst > 0)
+                      else time.timezone))
     params = {
         "device_platform": "web",
         "biz_id": 3,
         "app_id": "3001",
         "version_code": "22201",
         "unix": ms,
-        "timezone_offset": int(-time.timezone / 60),
+        "timezone_offset": tz_offset,
         "is_desktop": 1,
         "desktop_version": profile.get("version") or "",
         "sys_language": "zh",
@@ -258,46 +359,60 @@ def _desktop_params(profile: dict) -> dict:
         "device_id": profile.get("device_id") or "",
         "os_name": "Windows",
         "browser_name": "Chrome",
+        "device_memory": 32,
         "cpu_core_num": os.cpu_count() or 8,
         "browser_language": "zh-CN",
         "browser_platform": "Win32",
         "user_id": profile.get("real_user_id") or "",
-        "screen_width": 1920,
-        "screen_height": 1080,
+        "screen_width": width,
+        "screen_height": height,
     }
     params["client"] = "desktop"
     return params
 
 
-def _sign_headers(path: str, params: dict, body_str: str) -> dict:
-    ms = int(time.time() * 1000)
-    ts = ms // 1000
-    time_ms = ts * 1000
+def _sign_headers(path: str, params: dict, body_str: str, now_ms: int) -> dict:
+    """按客户端算法算 yy / x-timestamp / x-signature。
+
+    客户端（app.asar buildHeaders）：
+        yy          = md5(encodeURIComponent(path?params) + "_" + body + md5(now) + "ooui")
+        x-timestamp = floor(now/1000)
+        x-signature = md5(second + SALT + bodyText)
+    body 为空时按 "{}" 参与签名（客户端 GET 也带 "{}"）。
+    """
+    ts = now_ms // 1000
+    body_part = body_str or "{}"
     x_sig = md5(f"{ts}{SECRET}{body_str}".encode()).hexdigest()
     full = path + "?" + urllib.parse.urlencode(params)
-    yy_src = (f"{urllib.parse.quote(full, safe='')}_{body_str}"
-              f"{md5(str(time_ms).encode()).hexdigest()}ooui")
+    yy_src = (f"{_js_encode_uri_component(full)}_{body_part}"
+              f"{md5(str(now_ms).encode()).hexdigest()}ooui")
     return {"x-timestamp": str(ts),
             "x-signature": x_sig,
             "yy": md5(yy_src.encode()).hexdigest()}
 
 
-def _signed_claim(body: dict) -> tuple[int, str]:
+def _signed_claim(body: dict, host: str | None = None) -> tuple[int, str]:
     """按桌面端方式 POST /signin/claim（参数 + 签名头 + JSON body）。"""
     token, token_type = refresh_token()
     if not token:
         token, token_type, _ = load_token()
     profile = _desktop_profile()
+    now_ms = int(time.time()) * 1000
     body_str = json.dumps(body)
-    params = _desktop_params(profile)
+    params = _desktop_params(profile, now_ms)
+    base = host or CLIENT_HOST
     headers = {
         "Authorization": f"{token_type} {token}",
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "User-Agent": "mcode-auto-signin/1.0",
-        **_sign_headers(CLAIM_PATH, params, body_str),
+        "Origin": base,
+        "Referer": base + "/",
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/148.0.7778.280 Safari/537.36 "
+                       f"MiniMaxAgent/{profile.get('version') or '3.1.30'}"),
+        **_sign_headers(CLAIM_PATH, params, body_str, now_ms),
     }
-    url = HOST + CLAIM_PATH + "?" + urllib.parse.urlencode(params)
+    url = base + CLAIM_PATH + "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, data=body_str.encode("utf-8"),
                                  method="POST", headers=headers)
     try:
@@ -651,6 +766,14 @@ def cmd_auto() -> int:
         # checkin.py 读到就标「未确认到账」，不按成功入账。
         verdict, info = verify_claim(receipt)
         _record_check(verdict, info)
+        if verdict == "missing":
+            # 2026-12-24：同一桌面形状换另一个 host 再试一次（最多 2 次，不做循环重试）。
+            # 旧形状在两个 host 上都会被静默丢弃，所以这里只换 host、不换形状。
+            c3, b3 = _signed_claim(payload_body, host=HOST)
+            print(f"[claim-retry] HTTP {c3} (same desktop shape, alt host)")
+            if c3 == 200:
+                verdict, info = verify_claim(receipt)
+                _record_check(verdict, info)
         if verdict == "missing":
             latest = info.get("latest") or "无"
             print("[unconfirmed] 回执成功但服务端发放明细未出现今日条目"

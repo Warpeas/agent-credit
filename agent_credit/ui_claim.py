@@ -745,6 +745,10 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
         launched = True
         time.sleep(2)
     result_path = LOG_DIR / "xiaohuanxiong_claim.json"
+    # 2026-12-29：先删旧结果文件。脚本中途崩掉不写 OutFile 时，昨天的 ok 会被
+    # _read_result 当成今天到账（其余路线本来就会先删，这条漏了）。
+    if result_path.exists():
+        result_path.unlink()
     cmd = PS + [
         "-WindowStyle", "Hidden", "-File", str(SCRIPT_XIAOHUANXIONG_DETAILS),
         "-OutFile", str(result_path),
@@ -772,16 +776,42 @@ def _claim_xiaohuanxiong() -> tuple[bool, str]:
     return ok, (f"已启动客户端；{detail}" if launched else detail)
 
 
-def _claim_monkeycode() -> tuple[bool, str]:
+def _monkeycode_server_claimed() -> tuple[bool, str]:
+    """只读服务端 wallet/checkin：这个账户今天是否已领（跨机器标记的唯一可靠来源）。
+
+    两台登同一个账户，一台领到即账户已领。2026-12-29 IMINI 网页登录态失效
+    （NEED_LOGIN）、又没装桌面客户端，把「另一台已领」记成了 failed；其实
+    `/api/v1/users/wallet/checkin` 的 checked_in 就能证明。查不到凭据/网络失败
+    只是「判不了」，绝不干扰正常领取。
+    """
+    try:
+        from . import mc_credits
+
+        info = mc_credits.fetch_credits()
+    except Exception as exc:  # noqa: BLE001 - 查询失败只是判不了
+        return False, f"服务端复核不可用：{exc}"
+    if info.get("claimed_today") is True:
+        return True, f"服务端 checked_in=true，余额 {info.get('balance')}"
+    return False, f"服务端 checked_in={info.get('claimed_today')}，余额 {info.get('balance')}"
+
+
+def _claim_monkeycode() -> tuple[bool, str, str]:
     """Run the installed Tauri client's UIA flow after the web login expires.
 
     The helper performs its own read-only API pre-check, refuses login pages and
     blind clicks, and confirms checked_in=true before reporting success.
+
+    2026-12-29：拉起前先问一次服务端。上一轮实测账户已在另一台领取时，冷启动
+    客户端只会白等；有 checked_in=true 就直接记 already（不启动、不点击）。
     """
+    already, evidence = _monkeycode_server_claimed()
+    if already:
+        trace.note(f"MonkeyCode：{evidence}，同账户已在另一台领取，不启动客户端")
+        return True, f"同账户已在另一台领取（{evidence}），本机未启动客户端", "already"
     if not SCRIPT_MONKEYCODE_UI.is_file():
-        return False, f"缺少 {SCRIPT_MONKEYCODE_UI}"
+        return False, f"缺少 {SCRIPT_MONKEYCODE_UI}；{evidence}", "failed"
     if find_exe("monkeycode_credit") is None:
-        return False, "未找到 MonkeyCode 客户端"
+        return False, f"未找到 MonkeyCode 客户端；{evidence}", "pending"
     result_path = LOG_DIR / "monkeycode_claim.json"
     if result_path.exists():
         result_path.unlink()
@@ -791,8 +821,11 @@ def _claim_monkeycode() -> tuple[bool, str]:
     ]
     rc, _ = trace.stream(cmd, label="monkeycode_client", timeout=180, cwd=str(ROOT))
     if rc is None:
-        return False, "MonkeyCode 客户端签到核对超时"
-    return _read_result(result_path)
+        return False, f"MonkeyCode 客户端签到核对超时；{evidence}", "failed"
+    ok, detail = _read_result(result_path)
+    if ok:
+        return True, detail, "ok"
+    return False, f"{detail}；{evidence}", "failed"
 
 
 UI_ROUTE_IDS = ("autoclaw", "minimax", "lobsterai", "trae", "qodercn", "monkeycode_credit")
@@ -818,13 +851,71 @@ def _claim_state(result_path: Path, ok: bool) -> str:
     return status or ("ok" if ok else "pending")
 
 
+# 各账户 claim 结果文件：checkin 结束前把**最终判定**回写进去（见 claim()）。
+_CLAIM_STATE_FILES = {
+    "autoclaw": "autoclaw_claim.json",
+    "minimax": "minimax_claim.json",
+    "lobsterai": "lobsterai_claim.json",
+    "trae": "trae_claim.json",
+    "qodercn": "qodercn_claim.json",
+    "xiaohuanxiong": "xiaohuanxiong_claim.json",
+    "monkeycode_credit": "monkeycode_claim.json",
+}
+# 未成功的合法状态：保留脚本原话，绝不升级成 ok/already。
+_UNSUCCESS_STATES = ("pending", "failed", "notfound", "manual", "skip", "login_expired")
+
+
+def _align_claim_state(path: Path, ok: bool, state: str, detail: str) -> str:
+    """把最终判定写回结果文件，返回写回的 status。
+
+    规则（2026-12-29 定调）：
+      * 已到账（ok=True，含 already）→ status 只能是 ok / already，不能留 pending；
+      * 未成功（ok=False）→ 保留脚本原始状态（pending/failed/notfound/manual/skip），
+        绝不写成成功——「pending」不是成功，只是还没确认。脚本这轮没写文件时
+        文件里可能还留着上一轮/昨天的 ok，这里一并压回失败，不让它冒充今天到账。
+    脚本原始状态与新状态不同时记在 helper_status，原始证据不丢。
+    """
+    current = _read_status(path)
+    if ok:
+        final = "already" if state == "already" else "ok"
+    elif current in _UNSUCCESS_STATES:
+        final = current
+    else:
+        final = state if state in _UNSUCCESS_STATES else "failed"
+    payload = _read_payload(path) or {}
+    payload["status"] = final
+    payload["detail"] = detail
+    payload["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if current and current != final:
+        payload["helper_status"] = current
+    try:
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        trace.note(f"claim 结果文件写回失败（{path.name}）：{exc}")
+    return final
+
+
 def claim(account_id: str) -> tuple[bool, str, str]:
     """Drive the installed desktop client.
 
     返回 (ok, detail, state)。ok 为 True 表示「今日已签」——`already` 也算成功
-    （跨机器时另一台先签、本机只补台账）；state 是原始状态，供 checkin 区分
+    （跨机器时另一台先签、本机只补台账）；state 是**最终判定**，供 checkin 区分
     already / manual（需要人工处理）。
+
+    2026-12-29：无论走哪条路线，最终判定都回写进该账户的 claim 结果文件。以前
+    只有脚本自己写的原始状态（LobsterAI 明明服务端已到账、文件里还是 pending），
+    读日志的人/脚本很容易把中间态当结论；现在 status=最终判定，脚本原始状态留在
+    helper_status 里备查。
     """
+    ok, detail, state = _claim_route(account_id)
+    path = _CLAIM_STATE_FILES.get(account_id)
+    if path is not None:
+        state = _align_claim_state(LOG_DIR / path, ok, state, detail)
+    return ok, detail, state
+
+
+def _claim_route(account_id: str) -> tuple[bool, str, str]:
+    """真正的领取动作，返回脚本侧的原始结果（不改结果文件）。"""
     if account_id == "autoclaw":
         ok, detail = _claim_autoclaw()
         return ok, detail, _claim_state(LOG_DIR / "autoclaw_claim.json", ok)
@@ -842,8 +933,7 @@ def claim(account_id: str) -> tuple[bool, str, str]:
         ok, detail = _claim_xiaohuanxiong()
         return ok, detail, _claim_state(LOG_DIR / "xiaohuanxiong_claim.json", ok)
     if account_id == "monkeycode_credit":
-        ok, detail = _claim_monkeycode()
-        return ok, detail, _claim_state(LOG_DIR / "monkeycode_claim.json", ok)
+        return _claim_monkeycode()
     recipe = RECIPES.get(account_id)
     if recipe is None:
         return False, "无 UI 配方", "failed"

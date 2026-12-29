@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""商汤小浣熊积分明细解析（只读 UI 采集 → 台账载荷骨架）。
+"""商汤小浣熊积分明细解析（只读 UI 采集 → 台账载荷）。
 
 数据来源：scripts/xiaohuanxiong_credits_ui_capture.ps1 读到的控件名
 （logs/xiaohuanxiong_credits_capture.json）。走 research/SAFETY.md 允许路线 3
-（客户端自身界面）：只点「可用积分: N」展开明细，绝不点领取/签到/兑换。
+（客户端自身界面）：只点「可用积分」展开明细，绝不点领取/签到/兑换。
 
-口径（严格按 2026-12-11 起 ui_claim_xiaohuanxiong.ps1 已实测的排版，不猜未知字段）：
+口径（2026-12-29 按真实明细校准，替换 12-11 的旧假设）：
 
-  * 一条「到账」= 三行一组：
-        每日积分发放
-        YYYY-MM-DD 00:00 · 有效期至 MM-DD 24:00
-        +300
-    到期日取「有效期至」的 MM-DD，年份按发放日推（跨年顺延一年）。
-  * 余额 = 控件名「可用积分: N」。
-  * 消耗/任务扣减的排版**尚未验证**：这里一律不解析（spend 恒为空），
-    认不出的候选行进 unparsed 并带原因，绝不用余额倒推、也不猜类型。
-  * 载荷带 sync_ready=false：解析校准前 checkin.sync 会拒绝写入台账；
-    catalog 侧同时标了 sync_enabled: false，默认对账轮根本不跑它。
+  明细是「标题行 / 时间行 / 金额行」三行一组，共认出四类：
+    到账   每日积分领取（新版文案）或 每日积分发放（旧版文案）
+           YYYY-MM-DD HH:MM · 有效期 7 天
+           +300
+    到期   每日积分到期清零
+           YYYY-MM-DD HH:MM · MM-DD 发放
+           −104
+    消耗   任务消耗 · {标题} · {N} 次对话 YYYY-MM-DD HH:MM −196   ← 单行
+  另有两种页面级数字：当前「可用积分」与「积分构成」四桶（每日额度/每月额度/
+  奖励积分/加油包，单位积分）。
+
+  重要：明细**不给逐笔余额**，页面只有当前可用积分。所以这里不造「余额」字段，
+  只用「积分构成」+ 逐笔到账做交叉校验：活着的每日批次合计不能超过每日额度桶，
+  四个桶之和必须等于可用积分，否则整笔拒绝落账（宁可不写，不写错）。
+
+  落账语义（apply_payload）：
+    entries       = 仍有效的每日批次（逐笔，带到期日）+ 页面汇总桶的补差条目
+                    （每月额度/奖励积分/加油包不给逐笔到期日，按桶记，expires=None）
+    credit_events = 明细逐条事件（kind=earn/spend/expire，amount 带符号，append-only），
+                    「签到到账」与「消耗/到期清零」分开存，滚出明细窗口也不丢历史。
 
 用法：
   python -m agent_credit.xiaohuanxiong_credits            # 人读
@@ -29,15 +39,16 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import json
 import re
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import trace
+from . import ledger, trace
 from .apps import find_exe, launch
 from .paths import LOG_DIR
 # 与签到收尾同一套「进程枚举 / 主窗口判定 / 只杀本次新拉起实例」
@@ -51,17 +62,32 @@ PROC_NAMES = RECIPES[ACCOUNT]["process"]
 PS = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden"]
 # 主人在敲键/动鼠标时不抢前台（与 autoclaw_credits_ui_capture2.py 同一个阈值）
 MIN_IDLE_SECONDS = 8
+# 页面写「有效期 7 天」= 含领取当天共 7 个自然日，清零落在第 7 天 23:59。
+# 实测：12-22 发放 → 「2026-12-28 23:59 · 12-22 发放」清零，所以到期日 = 发放日 + 6。
+EXPIRY_OFFSET_DAYS = 6
 
-EARN_HEAD = "每日积分发放"
-# 「2026-12-29 00:00 · 有效期至 01-04 24:00」——分隔符实测是「·」，也容忍「•」
-RE_ENTRY_LINE = re.compile(
-    r"^(?P<granted>\d{4}-\d{2}-\d{2})\s+00:00\s*[·•]\s*有效期至\s+"
+EARN_HEADS = ("每日积分领取", "每日积分发放")
+EXPIRE_HEAD = "每日积分到期清零"
+# 时间行：新版「有效期 7 天」；旧版/网页版「有效期至 MM-DD 24:00」也留着
+RE_EARN_LINE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2})\s*[·•]\s*有效期\s*7\s*天$")
+RE_EARN_LINE_OLD = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})\s+00:00\s*[·•]\s*有效期至\s+"
     r"(?P<mm>\d{2})-(?P<dd>\d{2})\s+24:00$")
-# 「+300」（到账方向带加号；消耗方向未验证，因此只认加号）
-RE_AMOUNT = re.compile(r"^\+\s*(?P<amount>\d{1,6})$")
-RE_BALANCE = re.compile(r"^可用积分\s*[:：]?\s*(?P<value>[\d,]+)$")
-# 看起来像明细行、但没被上面任何一条规则认出来的：收进 unparsed 供校准
-CANDIDATE_HINTS = ("发放", "消耗", "扣减", "到期", "有效期", "签到", "兑换", "退回", "积分")
+RE_EXPIRE_LINE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2})\s*[·•]\s*"
+    r"(?P<batch>\d{2}-\d{2})\s*发放$")
+RE_EARN_AMOUNT = re.compile(r"^[+＋]\s*(?P<amount>\d{1,6})$")
+RE_SPEND_AMOUNT = re.compile(r"^[−\-－]\s*(?P<amount>\d{1,7})$")
+# 「任务消耗 · 空调选购调研 · 6 次对话 2026-12-21 22:46 −1309」
+RE_TASK_SPEND = re.compile(
+    r"^任务消耗\s*·\s*(?P<title>.+?)\s*·\s*(?P<dialogues>\d+)\s*次对话\s*"
+    r"(?P<date>\d{4}-\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2})\s*[−\-－]\s*(?P<amount>\d{1,7})$")
+RE_BALANCE_KV = re.compile(r"^可用积分\s*[:：]?\s*(?P<value>[\d,]+)$")
+RE_NUMBER = re.compile(r"^[\d,]+$")
+RE_DATETIME_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}")
+COMPOSITION_LABELS = (("daily", "每日额度"), ("monthly", "每月额度"),
+                      ("bonus", "奖励积分"), ("pack", "加油包"))
 UNPARSED_LIMIT = 40
 
 
@@ -82,31 +108,51 @@ def _idle_seconds() -> int:
     return int(((tick - li.dwTime) & 0xFFFFFFFF) / 1000)
 
 
-def _expires_iso(granted: date, mm: str, dd: str) -> str | None:
-    """把「有效期至 MM-DD 24:00」落成日期；跨年（01-04 对 12-29）顺延一年。"""
-    try:
-        candidate = date(granted.year, int(mm), int(dd))
-    except ValueError:
-        return None
-    if candidate < granted:
+def _to_int(token: str) -> int | None:
+    digits = str(token or "").replace(",", "").strip()
+    return int(digits) if digits.isdigit() else None
+
+
+def _expires_iso(granted: date, mm: str | None = None, dd: str | None = None) -> str | None:
+    """到期日：显式给了 MM-DD 就用它（跨年顺延），否则按「有效期 7 天」推算。"""
+    if mm and dd:
         try:
-            candidate = date(granted.year + 1, int(mm), int(dd))
+            candidate = date(granted.year, int(mm), int(dd))
         except ValueError:
             return None
-    return candidate.isoformat()
+        if candidate < granted:
+            try:
+                candidate = date(granted.year + 1, int(mm), int(dd))
+            except ValueError:
+                return None
+        return candidate.isoformat()
+    return (granted + timedelta(days=EXPIRY_OFFSET_DAYS)).isoformat()
+
+
+def _value_after(lines: list[str], label: str) -> int | None:
+    """标签后紧跟的数字名（页面把「每日额度」「2100」「积分」拆成三个控件）。"""
+    for idx, line in enumerate(lines):
+        if line != label:
+            continue
+        for nxt in lines[idx + 1: idx + 4]:
+            if RE_NUMBER.match(nxt):
+                return _to_int(nxt)
+    return None
 
 
 def parse_names(names: list[str]) -> dict[str, Any]:
-    """把控件名解析成 {earn, spend, balance, unparsed, reasons}。
+    """把控件名解析成 {earn, spend, balance, composition, unparsed, reasons}。
 
-    只认「每日积分发放 / 日期行 / +金额」三行一组；其余一律不猜：
-    认不出的候选行进 unparsed（带原因），spend 恒为空（排版未验证）。
+    只认真实明细里出现过的四类排版；其余一律不猜（进 unparsed 带原因）。
+    明细不给逐笔余额，所以这里也没有 per-entry balance 字段。
     """
     lines = [str(n).strip() for n in names or [] if str(n).strip()]
     earn: list[dict[str, Any]] = []
+    spend: list[dict[str, Any]] = []
     unparsed: list[dict[str, Any]] = []
     balances: list[int] = []
-    seen: set[tuple[str, int, str | None]] = set()
+    seen_earn: set[tuple[str, str, int]] = set()
+    seen_spend: set[tuple[str, str, int, str]] = set()
 
     def note_unparsed(raw: list[str], reason: str) -> None:
         if len(unparsed) < UNPARSED_LIMIT:
@@ -115,65 +161,131 @@ def parse_names(names: list[str]) -> dict[str, Any]:
     i = 0
     while i < len(lines):
         line = lines[i]
-        m_bal = RE_BALANCE.match(line)
+
+        m_bal = RE_BALANCE_KV.match(line)
         if m_bal:
-            digits = m_bal.group("value").replace(",", "")
-            if digits.isdigit():
-                balances.append(int(digits))
+            value = _to_int(m_bal.group("value"))
+            if value is not None:
+                balances.append(value)
             i += 1
             continue
-        if line == EARN_HEAD:
-            granted_line = lines[i + 1] if i + 1 < len(lines) else ""
+
+        m_task = RE_TASK_SPEND.match(line)
+        if m_task:
+            at = f"{m_task.group('date')} {m_task.group('time')}"
+            amount = int(m_task.group("amount"))
+            key = (at, "任务消耗", amount, m_task.group("title"))
+            if key not in seen_spend:
+                seen_spend.add(key)
+                spend.append({
+                    "kind": "spend",
+                    "type": "任务消耗",
+                    "occurred_at": m_task.group("date"),
+                    "time": m_task.group("time"),
+                    "amount": -amount,
+                    "title": m_task.group("title"),
+                    "dialogues": int(m_task.group("dialogues")),
+                    "raw": [line],
+                })
+            i += 1
+            continue
+
+        if line in EARN_HEADS or line == EXPIRE_HEAD:
+            time_line = lines[i + 1] if i + 1 < len(lines) else ""
             amount_line = lines[i + 2] if i + 2 < len(lines) else ""
-            m_date = RE_ENTRY_LINE.match(granted_line)
-            if not m_date:
-                note_unparsed([line, granted_line], "发放条目缺「日期 00:00 · 有效期至 MM-DD 24:00」行")
+            if line == EXPIRE_HEAD:
+                m_line = RE_EXPIRE_LINE.match(time_line)
+                if not m_line:
+                    note_unparsed([line, time_line], "清零条目缺「日期 时间 · MM-DD 发放」行")
+                    i += 1
+                    continue
+                m_amt = RE_SPEND_AMOUNT.match(amount_line)
+                if not m_amt:
+                    note_unparsed([line, time_line, amount_line], "清零条目缺「−金额」行")
+                    i += 2
+                    continue
+                at = f"{m_line.group('date')} {m_line.group('time')}"
+                amount = int(m_amt.group("amount"))
+                key = (at, EXPIRE_HEAD, amount, m_line.group("batch"))
+                if key not in seen_spend:
+                    seen_spend.add(key)
+                    spend.append({
+                        "kind": "expire",
+                        "type": EXPIRE_HEAD,
+                        "occurred_at": m_line.group("date"),
+                        "time": m_line.group("time"),
+                        "amount": -amount,
+                        "batch": f"{m_line.group('batch')} 发放",
+                        "raw": [line, time_line, amount_line],
+                    })
+                i += 3
+                continue
+
+            m_line = RE_EARN_LINE.match(time_line) or RE_EARN_LINE_OLD.match(time_line)
+            if not m_line:
+                note_unparsed([line, time_line], "到账条目缺「日期 时间 · 有效期…」行")
                 i += 1
                 continue
-            m_amt = RE_AMOUNT.match(amount_line)
+            m_amt = RE_EARN_AMOUNT.match(amount_line)
             if not m_amt:
-                note_unparsed([line, granted_line, amount_line], "发放条目缺「+金额」行（可能是消耗排版，未验证）")
+                note_unparsed([line, time_line, amount_line], "到账条目缺「+金额」行")
                 i += 2
                 continue
             try:
-                granted = date.fromisoformat(m_date.group("granted"))
+                granted = date.fromisoformat(m_line.group("date"))
             except ValueError:
-                note_unparsed([line, granted_line], "发放日期不是合法日期")
+                note_unparsed([line, time_line], "到账日期不是合法日期")
                 i += 3
                 continue
             amount = int(m_amt.group("amount"))
-            expires = _expires_iso(granted, m_date.group("mm"), m_date.group("dd"))
-            key = (granted.isoformat(), amount, expires)
-            if key in seen:
-                # 主窗口 + 独立窗口会各报一次同名控件：按「发放日+金额+到期日」去重
-                i += 3
-                continue
-            seen.add(key)
-            earn.append({
-                "kind": "daily",
-                "granted_at": granted.isoformat(),
-                "time": "00:00",
-                "amount": amount,
-                "expires_at": expires,
-                "source": EARN_HEAD,
-                "raw": [line, granted_line, amount_line],
-            })
+            clock = m_line.groupdict().get("time") or "00:00"
+            expires = _expires_iso(granted, m_line.groupdict().get("mm"), m_line.groupdict().get("dd"))
+            key = (granted.isoformat(), clock, amount)
+            if key not in seen_earn:
+                seen_earn.add(key)
+                earn.append({
+                    "kind": "earn",
+                    "type": line,
+                    "granted_at": granted.isoformat(),
+                    "time": clock,
+                    "amount": amount,
+                    "expires_at": expires,
+                    "raw": [line, time_line, amount_line],
+                })
             i += 3
             continue
-        if line.startswith("+") or any(h in line for h in CANDIDATE_HINTS):
-            note_unparsed([line], "未识别的明细行（排版未验证，不猜类型）")
+
+        # 只把「像是明细行却没认出来」的碎片留痕（孤立金额/时间行、任务消耗异形），
+        # 页面标题、FAQ、构成标签这类文案不算漏认。
+        if RE_EARN_AMOUNT.match(line) or RE_SPEND_AMOUNT.match(line):
+            note_unparsed([line], "孤立金额行（前面缺标题/时间行）")
+        elif RE_DATETIME_PREFIX.match(line):
+            note_unparsed([line], "孤立时间行（前面缺标题行）")
+        elif line.startswith("任务消耗"):
+            note_unparsed([line], "任务消耗条目排版未识别")
         i += 1
+
+    # 余额：页面把「可用积分」和数字拆成两个控件；也兼容「可用积分: 9,188」单控件
+    if not balances:
+        value = _value_after(lines, "可用积分")
+        if value is not None:
+            balances.append(value)
+    composition: dict[str, int] = {}
+    for key, label in COMPOSITION_LABELS:
+        value = _value_after(lines, label)
+        if value is not None:
+            composition[key] = value
 
     reasons: list[str] = []
     if len(set(balances)) > 1:
         reasons.append(f"「可用积分」出现多个不同值 {sorted(set(balances))}，取不了准数")
     if not earn:
-        reasons.append("没匹配到任何「每日积分发放 / 有效期至 / +金额」三行组（明细未展开或改版）")
+        reasons.append("没匹配到任何「每日积分领取/发放 + 有效期 + 金额」条目（明细未展开或改版）")
     return {
         "earn": earn,
-        "spend": [],
-        "spend_note": "消耗/任务扣减条目排版未验证，本版不解析（等真实明细校准）",
+        "spend": spend,
         "balance": balances[0] if len(set(balances)) == 1 else None,
+        "composition": composition,
         "unparsed": unparsed,
         "unparsed_total": len(unparsed),
         "reasons": reasons,
@@ -181,7 +293,7 @@ def parse_names(names: list[str]) -> dict[str, Any]:
 
 
 def build_payload(capture: dict[str, Any]) -> dict[str, Any]:
-    """采集结果 → 台账载荷。sync_ready=false 是给 checkin.sync 的硬闸门。"""
+    """采集结果 → 明细载荷。sync_ready=true 表示解析口径已按真实明细校准。"""
     parsed = parse_names(capture.get("names") or [])
     return {
         "account": ACCOUNT,
@@ -190,14 +302,132 @@ def build_payload(capture: dict[str, Any]) -> dict[str, Any]:
         "captured_at": capture.get("captured_at"),
         "panel_open": bool(capture.get("panel_open")),
         "balance": parsed["balance"],
+        "composition": parsed["composition"],
         "earn": parsed["earn"],
         "spend": parsed["spend"],
-        "spend_note": parsed["spend_note"],
         "unparsed": parsed["unparsed"],
         "unparsed_total": parsed["unparsed_total"],
         "reasons": parsed["reasons"],
-        "sync_ready": False,
+        "sync_ready": True,
     }
+
+
+def _event_id(event: dict[str, Any]) -> str:
+    raw = "|".join(str(event.get(k) or "") for k in
+                   ("kind", "occurred_at", "time", "amount", "type", "title", "batch"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _events_of(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for e in payload.get("earn") or []:
+        item = {"kind": "earn", "type": e["type"], "occurred_at": e["granted_at"],
+                "time": e.get("time") or "00:00", "amount": int(e["amount"]),
+                "expires_at": e.get("expires_at")}
+        item["id"] = _event_id(item)
+        events.append(item)
+    for s in payload.get("spend") or []:
+        item = {"kind": s["kind"], "type": s["type"], "occurred_at": s["occurred_at"],
+                "time": s.get("time") or "00:00", "amount": int(s["amount"])}
+        for key in ("title", "dialogues", "batch"):
+            if s.get(key) is not None:
+                item[key] = s[key]
+        item["id"] = _event_id(item)
+        events.append(item)
+    return events
+
+
+def _bucket_entry(source: str, amount: int, note: str) -> dict[str, Any]:
+    return {
+        "id": f"{ACCOUNT}-bucket-{source}",
+        "amount": int(amount),
+        "remaining": int(amount),
+        "granted_at": None,
+        "expires_at": None,
+        "source": source,
+        "expiry_basis": "unknown",
+        "status": "active",
+        "used": 0,
+        "note": note,
+    }
+
+
+def apply_payload(data: dict[str, Any], payload: dict[str, Any],
+                  on: date | None = None) -> dict[str, Any]:
+    """把明细载荷写进台账（对账语义：不记签到、不动连签）。
+
+    entries 由「仍有效的每日批次（逐笔）」+「页面汇总桶（补差）」构成，两者合计
+    必须等于页面「可用积分」，否则整笔拒绝（不写猜的数字）。逐笔事件另外
+    append-only 进 credit_events，签到到账与消耗/到期清零分栏存放。
+    """
+    on = on or ledger.today()
+    balance = payload.get("balance")
+    if not isinstance(balance, int) or isinstance(balance, bool):
+        raise ValueError(f"明细没读到「可用积分」（balance={balance!r}），拒绝落账")
+    st = ledger.state(data, ACCOUNT)
+    before = ledger.remaining(data, ACCOUNT, on)
+
+    entries: list[dict[str, Any]] = []
+    alive_daily = 0
+    for e in payload.get("earn") or []:
+        granted = date.fromisoformat(e["granted_at"])
+        expires = e.get("expires_at") or _expires_iso(granted)
+        if expires and date.fromisoformat(expires) < on:
+            continue  # 已过期的批次不进活条目（明细里仍作为事件留痕）
+        digest = hashlib.sha1(
+            f"{ACCOUNT}|{e['granted_at']}|{e.get('time')}|{e['amount']}|{expires}".encode("utf-8")
+        ).hexdigest()[:10]
+        entries.append({
+            "id": f"{ACCOUNT}-{e['granted_at']}-ui-{digest}",
+            "amount": int(e["amount"]),
+            "remaining": int(e["amount"]),
+            "granted_at": e["granted_at"],
+            "expires_at": expires,
+            "source": e["type"],
+            "expiry_basis": "server" if e.get("expires_at") else "derived",
+            "status": "active",
+            "used": 0,
+        })
+        alive_daily += int(e["amount"])
+
+    composition = payload.get("composition") or {}
+    daily_total = composition.get("daily")
+    if isinstance(daily_total, int):
+        residual = daily_total - alive_daily
+        if residual < 0:
+            raise ValueError(
+                f"明细矛盾：仍有效每日批次合计 {alive_daily} > 每日额度桶 {daily_total}，拒绝落账")
+        if residual > 0:
+            entries.append(_bucket_entry("每日额度（汇总补差）", residual,
+                                        "页面汇总大于可见批次合计：明细只展示近期，差额按桶记"))
+    for key, label in (("monthly", "每月额度"), ("bonus", "奖励积分"), ("pack", "加油包")):
+        value = composition.get(key)
+        if isinstance(value, int) and value > 0:
+            entries.append(_bucket_entry(label, value, "页面积分构成：不给逐笔到期日，按桶记"))
+
+    total = sum(int(e["remaining"]) for e in entries
+                if not e.get("expires_at") or date.fromisoformat(e["expires_at"]) >= on)
+    if total != balance:
+        raise ValueError(
+            f"明细与构成对不上：entries 合计 {total} ≠ 页面可用积分 {balance}，拒绝落账")
+
+    st["entries"] = entries
+    st["composition"] = composition
+    st["balance_at_capture"] = balance
+    st["detail_captured_at"] = payload.get("captured_at")
+    # 事件 append-only：明细窗口会滚动，滚出去的历史靠这里保留
+    known = {e.get("id") for e in st.get("credit_events") or []}
+    events = list(st.get("credit_events") or [])
+    for item in _events_of(payload):
+        if item["id"] not in known:
+            known.add(item["id"])
+            events.append(item)
+    events.sort(key=lambda e: (e.get("occurred_at") or "", e.get("time") or ""))
+    st["credit_events"] = events
+    active = sum(1 for e in entries if int(e["remaining"]) > 0
+                 and (not e.get("expires_at") or date.fromisoformat(e["expires_at"]) >= on))
+    return {"before": before, "after": ledger.remaining(data, ACCOUNT, on),
+            "entries": active, "events": len(events)}
 
 
 def _write_capture(payload: dict[str, Any]) -> Path:
@@ -277,23 +507,31 @@ def load_capture(fresh_only: bool = True) -> dict[str, Any]:
 
 def format_text(payload: dict[str, Any]) -> str:
     out = [f"商汤小浣熊积分明细（只读 UI 采集 {payload.get('captured_at') or '未知'}）",
-           f"余额（页面「可用积分」）：{payload.get('balance')}",
+           f"可用积分：{payload.get('balance')}   积分构成：{payload.get('composition')}",
            ""]
     earn = payload.get("earn") or []
-    out.append(f"到账（每日积分发放）{len(earn)} 笔：")
+    out.append(f"到账 {len(earn)} 笔（每日积分）：")
     for e in earn:
-        out.append(f"  - {e['granted_at']} {e.get('time') or '00:00'}  +{e['amount']}"
-                   f"  到期 {e.get('expires_at') or '未知'}")
-    out.append(f"消耗：本版不解析（{payload.get('spend_note')}）")
+        out.append(f"  + {e['granted_at']} {e.get('time')}  +{e['amount']}  到期 {e.get('expires_at')}")
+    spend = payload.get("spend") or []
+    out.append(f"消耗/到期清零 {len(spend)} 笔：")
+    for s in spend:
+        extra = s.get("title") or s.get("batch") or ""
+        out.append(f"  - {s['occurred_at']} {s.get('time')}  {s['amount']}  "
+                   f"{s['type']}{('（' + extra + '）') if extra else ''}")
     if payload.get("unparsed"):
-        out.append(f"未识别行 {payload.get('unparsed_total')} 条（供校准）：")
-        for u in payload["unparsed"][:10]:
-            out.append(f"  ? {' / '.join(u['raw'])[:120]}  ← {u['reason']}")
+        out.append(f"未识别行 {payload.get('unparsed_total')} 条：")
+        for u in payload["unparsed"][:8]:
+            out.append(f"  ? {' / '.join(u['raw'])[:110]}  ← {u['reason']}")
     for reason in payload.get("reasons") or []:
         out.append(f"注意：{reason}")
-    out.append("")
-    out.append("台账写入：未接（sync_ready=false；校准后打开）")
     return "\n".join(out)
+
+
+def _fresh_capture_exists() -> bool:
+    data = _read_capture_file() or {}
+    return (str(data.get("status")) == "ok"
+            and str(data.get("captured_at") or "")[:10] == date.today().isoformat())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -307,13 +545,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ledger", action="store_true", help="输出对账载荷（credits_command 约定）")
     args = ap.parse_args(argv)
 
-    if args.capture:
+    # 对账入口自己保证「今天的数据」：没新鲜采集就现场采一次（主人在用则让位，
+    # 采集内部有 idle 闸门），不把「昨天明细」当今天写进台账。
+    if args.capture or (args.ledger and not args.allow_stale and not _fresh_capture_exists()):
         capture(launch_if_needed=not args.no_launch)
     data = load_capture(fresh_only=not args.allow_stale)
     payload = build_payload(data)
 
     if args.ledger:
-        print(json.dumps(payload, ensure_ascii=False))
+        print(json.dumps({"ui_detail": payload}, ensure_ascii=False))
         return 0
     if args.line:
         print(json.dumps({"balance": payload["balance"], "captured_at": payload["captured_at"]},

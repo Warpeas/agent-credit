@@ -793,6 +793,11 @@ def _apply_sync_payload(
     """
     if not isinstance(payload, dict):
         raise ValueError("对账输出不是 JSON 对象")
+    # 2026-12-29：小浣熊明细采集是骨架版（只认「每日积分发放」到账，消耗排版未校准），
+    # 载荷显式标 sync_ready=false。这里硬拒绝，避免有人把它接进 credits_command 后
+    # 用「猜出来的」发放/余额覆盖台账（历史上余额被清成 0 的坑已经踩过两次）。
+    if payload.get("sync_ready") is False:
+        raise ValueError("对账载荷标记 sync_ready=false（明细解析尚未校准），拒绝写入台账")
     # 账期口径随载荷落账：服务端的 expireTime 是账期边界，不等于每笔的到期日
     # （2026-11-10 Trae 实测：账期 11-30，但 27 笔签到积分实际在 11-12~12-11 间到期）。
     # 存下来供看板/排查区分「边界」与「真值」，不参与余额计算。
@@ -846,6 +851,20 @@ def _apply_sync_payload(
     raise ValueError("对账输出缺少 grants 或 balance 字段")
 
 
+def _sync_command(acc: dict[str, Any], explicit: bool) -> str:
+    """该账户本轮要不要对账，返回要跑的命令（空串 = 不对账）。
+
+    catalog 标了 `sync_enabled: false` 的账户只在**显式** `credit.py sync --only`
+    时跑：每日对账轮（checkin 末尾、定时 sync）跳过它。2026-12-29 给小浣熊明细
+    采集用——解析口径还没拿真实明细校准完，先不接进默认路径。
+    """
+    command = (acc.get("credits_command") or "").strip() \
+        or (acc.get("status_command") or "").strip()
+    if command and acc.get("sync_enabled") is False and not explicit:
+        return ""
+    return command
+
+
 def sync(
     only: str | None = None,
     data: dict[str, Any] | None = None,
@@ -853,7 +872,8 @@ def sync(
 ) -> list[dict[str, Any]]:
     """对账：拉服务端真实余额校正台账（不记签到、不动连签状态）。
 
-    能力来自 catalog：credits_command（逐条明细，优先）或 status_command（总量快照）。
+    能力来自 catalog：credits_command（逐条明细，优先）或 status_command（总量快照）；
+    `sync_enabled: false` 的账户只在显式 `--only` 时才跑（见 _sync_command）。
     两个开关：AGENT_CREDIT_SKIP_SYNC=1 只关对账；AGENT_CREDIT_SKIP_EXTERNAL=1
     （测试用）连带关——对账命令同属 external，测试里不该真联网。
     单账户失败只记一条，不影响其他账户，更不改变 checkin 的退出码。
@@ -879,8 +899,7 @@ def sync(
         if plan_reason:
             trace.note(f"{acc['name']} 对账跳过：{plan_reason}", label=acc["id"])
             continue
-        command = (acc.get("credits_command") or "").strip() \
-            or (acc.get("status_command") or "").strip()
+        command = _sync_command(acc, explicit=only is not None)
         if not command:
             continue
         missing = _missing_requires(acc)

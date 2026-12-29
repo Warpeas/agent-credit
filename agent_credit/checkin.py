@@ -798,6 +798,12 @@ def _apply_sync_payload(
     # 用「猜出来的」发放/余额覆盖台账（历史上余额被清成 0 的坑已经踩过两次）。
     if payload.get("sync_ready") is False:
         raise ValueError("对账载荷标记 sync_ready=false（明细解析尚未校准），拒绝写入台账")
+    if isinstance(payload.get("ui_detail"), dict):
+        # 客户端积分明细载荷（小浣熊）：逐笔到账→entries、到账/消耗→credit_events。
+        # 模块自己校验「构成桶之和 = 页面可用积分」，对不上就拒绝，这里只做分发。
+        from . import xiaohuanxiong_credits  # 局部导入：只有带明细载荷的对账才需要 UI 模块
+        result = xiaohuanxiong_credits.apply_payload(data, payload["ui_detail"], on)
+        return {**result, "mode": "ui-detail"}
     # 账期口径随载荷落账：服务端的 expireTime 是账期边界，不等于每笔的到期日
     # （2026-11-10 Trae 实测：账期 11-30，但 27 笔签到积分实际在 11-12~12-11 间到期）。
     # 存下来供看板/排查区分「边界」与「真值」，不参与余额计算。

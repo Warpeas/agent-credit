@@ -554,18 +554,16 @@ accounts:
     # 安全放弃，不再重启（避免误杀宿主 Box-Agent 依赖的小浣熊常驻 MCP 服务）。
     claim_mode: ui
     failure_is_error: true
-    # 【2026-12-29 明细只读采集·骨架】读客户端积分明细、逐笔落台账的入口。
+    # 【2026-12-29 明细只读采集】读客户端积分明细、逐笔落台账的入口。
     # 采集：scripts/xiaohuanxiong_credits_ui_capture.ps1（附加已运行客户端→点一次
-    # 「可用积分: N」展开明细→吐控件名，只读，不碰领取/签到）；解析：
-    # agent_credit/xiaohuanxiong_credits.py（严格按 2026-12-11 已实测的三行排版：
-    # 「每日积分发放」「YYYY-MM-DD 00:00 · 有效期至 MM-DD 24:00」「+300」；
-    # 消耗/任务扣减的排版未验证 → 不解析，认不出的行进 unparsed 带原因）。
-    # sync_enabled: false = 默认对账轮（checkin 末尾 / 定时 sync）跳过它，只有显式
-    # `python credit.py sync --only xiaohuanxiong` 才会跑；载荷另带 sync_ready=false，
-    # 双重闸门防止未校准的解析覆盖台账余额。等真实明细校准（到账/消耗分开落账）
-    # 并跑通实跑核对后，删掉 sync_enabled 这一行才接入日常对账。
+    # 「可用积分」展开明细→吐控件名，只读，不碰领取/签到）；解析：
+    # agent_credit/xiaohuanxiong_credits.py——按 2026-12-29 真实明细校准的四类排版：
+    # 每日积分领取/发放（+300，有效期 7 天）、每日积分到期清零（−N，{MM-DD} 发放）、
+    # 任务消耗 · 标题 · N 次对话（−N），外加「可用积分」与「积分构成」四桶。
+    # 落账：到账批次→entries（含汇总桶补差），到账/消耗/清零→credit_events 分栏；
+    # 「构成桶之和 ≠ 页面可用积分」直接拒绝，不写猜的数字。明细滚动窗口外的历史
+    # 靠 credit_events 累积保留。已接进每日对账（checkin 末尾 / credit.py sync）。
     credits_command: '"%LOCALAPPDATA%\Programs\Python\Python312\python.exe" -u "{REPO}\scripts\xiaohuanxiong_credits.py" --ledger'
-    sync_enabled: false
     sync_timeout: 180
     # 网页签（2026-11-16 接入实测跑通）：登录态在项目内持久 profile
     # data\webprofiles\xiaohuanxiong\，cookie 由 Edge 自己保管，本脚本不读

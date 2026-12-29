@@ -25,6 +25,12 @@ creditsUsage / checkinSnapshot），不碰凭据、不解密、无注入——
 这时 dump 的 fetched_at 还必须晚于领取时刻——扩展导出是异步的，「当天内的旧快照」
 同样会把刚到账的 100 冲掉（11-05 09:32 实锤，手工重跑 sync 才补回来）。
 
+2026-12-29 补第三处：领取时刻还要随台账落盘（ledger.last_claim_at）。补采/收尾的
+sync 是**另一个进程**，拿不到上面那个环境变量；只靠 env 时，签到侧拒了旧 dump
+（00:08:38），链路 00:08:41 另起的 sync 又把同一份 00:02:42 快照登记成 1,609
+（1,933→1,609），+50 被冲掉、净减 274 且无消耗证据。现在两道来源共用同一个
+时间守卫：env 优先（同进程最严），没有就读台账里今天的领取时刻。
+
 用法：
     python -m agent_credit.trae_credits            # 人类可读
     python -m agent_credit.trae_credits --json     # 账本对账载荷（sync 消费）
@@ -41,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from .console import use_utf8
+from .ledger import load as load_ledger, state as ledger_state
 from .paths import LOG_DIR
 
 DUMP_PATH = LOG_DIR / "trae_credit_detail.json"
@@ -51,6 +58,8 @@ ACCOUNT = "trae"
 # 本轮领取的时刻（epoch 秒）。checkin 在签成之后、对账之前写入；空 = 没领过，
 # 只按日粒度判新鲜。见 freshness_refusal。
 CLAIM_AFTER_ENV = "AGENT_CREDIT_CLAIM_AFTER"
+# 台账里「今天这笔领取的时刻」——跨进程的补采 sync 只能从这儿拿（见 _claim_cutoff）。
+CLAIM_AT_KEY = "last_claim_at"
 
 
 class CreditQueryError(Exception):
@@ -180,6 +189,36 @@ def dump_time(parsed: dict[str, Any]) -> datetime | None:
         return None
 
 
+def _claim_cutoff(on: date) -> float | None:
+    """今天这笔领取的时刻（epoch 秒）；不知道就 None。
+
+    两个来源，先精确后兜底：
+      1) AGENT_CREDIT_CLAIM_AFTER——checkin 进程内设的「本轮领取之后」下限，
+         同进程的收尾 sync 用它，口径最严；
+      2) 台账 state.last_claim_at——跨进程时唯一能拿到领取时刻的地方。少了它，
+         补采路径（另起的 credit.py sync --only trae）会对同一份旧 dump 再登记
+         一次，把刚到账的额度冲掉（2026-12-29 00:08:41 实况）。
+    只看今天的：隔天的领取时刻跟今天的 dump 新鲜度无关。
+    """
+    raw = (os.environ.get(CLAIM_AFTER_ENV) or "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass  # 写坏了不拦（沿用旧行为），退回台账口径
+    try:
+        stamp = str(ledger_state(load_ledger(), ACCOUNT).get(CLAIM_AT_KEY) or "")
+    except (OSError, ValueError):
+        return None
+    if not stamp:
+        return None
+    try:
+        moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return moment.timestamp() if moment.date() == on else None
+
+
 def freshness_refusal(parsed: dict[str, Any], on: date | None = None) -> str:
     """这份 dump 能不能拿去登记。可以 -> ''；不行 -> 原因（main 直接打印）。
 
@@ -189,6 +228,7 @@ def freshness_refusal(parsed: dict[str, Any], on: date | None = None) -> str:
          实况：09:30:19 领取成功，09:32:54 对账读的是 09:11 抓的 dump
          （remaining 2950，真值 3050.37），reconcile 把台账从 3050 拉回 2950——
          刚到账的 100 被自家对账冲掉了。日粒度看不出这种「当天内的旧快照」。
+         2026-12-29 起这个时刻也会从台账读（见 _claim_cutoff），补采进程同样受管。
     """
     on = on or date.today()
     if dump_date(parsed) != on:
@@ -196,12 +236,8 @@ def freshness_refusal(parsed: dict[str, Any], on: date | None = None) -> str:
             f"dump 不是今天的（{parsed.get('day_key') or parsed.get('fetched_at') or '未知'}），"
             "拒绝登记：旧 dump 会把签到后的真实余额覆盖成旧值"
         )
-    raw = (os.environ.get(CLAIM_AFTER_ENV) or "").strip()
-    if not raw:
-        return ""
-    try:
-        claim_ts = float(raw)
-    except ValueError:
+    claim_ts = _claim_cutoff(on)
+    if claim_ts is None:
         return ""
     stamp = dump_time(parsed)
     if stamp is None:

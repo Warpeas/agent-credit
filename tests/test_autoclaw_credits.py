@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -93,7 +94,9 @@ def test_parse_entries_tolerates_ocr_noise() -> None:
 def test_balance_equals_fifo_total() -> None:
     data = {"status": "ok", "captured_at": "2026-12-23 09:48:15",
             "frames": [FRAME_BALANCE, FRAME_EARLY, FRAME_ENTRIES]}
-    payload = ac.build_payload(data)
+    # 真实帧的发放/到期日是固定字符串，过期判定要跟「采集当天」比；不注入时钟的话
+    # 这条断言会随真实日期漂移（12-26/27/28 一过，那几笔就被按过期清零 → total 1,100）。
+    payload = ac.build_payload(data, today=date(2026, 12, 23))
     assert payload["balance_at_capture"] == 2200
     assert payload["total"] == 2200  # 7 笔都没被使用过
 

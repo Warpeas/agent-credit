@@ -350,7 +350,8 @@ def fifo_remaining(entries: list[dict], balance: int) -> list[dict]:
     return leftovers
 
 
-def build_payload(data: dict, balance_override: int | None = None) -> dict:
+def build_payload(data: dict, balance_override: int | None = None,
+                  *, today: date | None = None) -> dict:
     if data.get("status") == "unknown":
         # 2026-12-21：busy_owner 降级路径。显式给 unknown，上层别当成「签到失败/pending」。
         return {"account": ACCOUNT, "status": "unknown", "unknown": True,
@@ -363,11 +364,11 @@ def build_payload(data: dict, balance_override: int | None = None) -> dict:
     if balance is None:
         raise SystemExit("balance (总积分) not found in capture")
     leftovers = fifo_remaining(entries, balance)
-    today = date.today()
+    ref = today or date.today()
     grants = []
     for e in sorted(entries, key=lambda x: x["occurred_at"]):
         rem = leftovers[id(e)]
-        expired = bool(e["expires_at"] and e["expires_at"][:10] < today.isoformat())
+        expired = bool(e["expires_at"] and e["expires_at"][:10] < ref.isoformat())
         if expired:
             rem = 0
         grants.append({

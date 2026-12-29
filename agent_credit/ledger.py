@@ -297,7 +297,17 @@ def consume(data: dict[str, Any], account_id: str, amount: int, on: date | None 
     return used
 
 
-def mark_claimed(data: dict[str, Any], account_id: str, on: date | None = None) -> int:
+def mark_claimed(data: dict[str, Any], account_id: str, on: date | None = None,
+                 at: datetime | None = None) -> int:
+    """记今天签过（连签 +1）。跨天时同时落领取时刻 last_claim_at。
+
+    last_claim_at 给「明细快照必须晚于领取」那道闸门用（trae_credits.
+    freshness_refusal）：补采/收尾 sync 是另一个进程，读不到 checkin 进程里的
+    AGENT_CREDIT_CLAIM_AFTER，只能从台账拿领取时刻——否则同一份旧 dump 换个
+    进程就能再入账一次（2026-12-29 00:08:41 实况：签到侧已拒，补采仍把
+    00:02:42 的旧快照登记成 1,609，刚到账的 +50 被冲掉）。
+    同一天重复调用不刷新它：刷新会把当天早些时候抓的、确实晚于领取的 dump 误判成旧快照。
+    """
     on = on or today()
     st = state(data, account_id)
     last = parse_date(st.get("last_claim_date"))
@@ -308,6 +318,7 @@ def mark_claimed(data: dict[str, Any], account_id: str, on: date | None = None) 
     else:
         st["streak_current"] = 1
     st["last_claim_date"] = on.isoformat()
+    st["last_claim_at"] = (at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
     return st["streak_current"]
 
 

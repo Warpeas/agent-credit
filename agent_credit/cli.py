@@ -21,6 +21,7 @@ from . import board as board_mod
 from . import autoclaw_credits
 from . import trae_credits
 from . import qodercn_credits
+from . import xiaohuanxiong_credits
 from .apps import launch
 from .catalog import accounts, find_account
 from .doctor import format_report, report
@@ -399,8 +400,30 @@ def cmd_credits(args: argparse.Namespace) -> int:
         else:
             print(autoclaw_credits.format_text(payload))
         return 0
-    print("积分明细查询目前支持 workbuddy / trae / monkeycode_credit / qodercn"
-          "（其余家见 research/answers/ 的登记进度）",
+    if account == "xiaohuanxiong":
+        # 数据源 = 只读 UI 采集（scripts/xiaohuanxiong_credits_ui_capture.ps1）的
+        # 当天新鲜 JSON；拒绝旧采集，避免把昨天明细当今天。
+        try:
+            data = xiaohuanxiong_credits.load_capture(fresh_only=not args.allow_stale)
+        except SystemExit as exc:
+            print(f"查询失败：{exc}", file=sys.stderr)
+            return 1
+        payload = xiaohuanxiong_credits.build_payload(data)
+        if args.ledger:
+            print(json.dumps(payload, ensure_ascii=False))
+            return 0
+        if args.line:
+            print(json.dumps({"balance": payload["balance"],
+                              "captured_at": payload["captured_at"]},
+                             ensure_ascii=False))
+            return 0
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=1, default=str))
+        else:
+            print(xiaohuanxiong_credits.format_text(payload))
+        return 0
+    print("积分明细查询目前支持 workbuddy / trae / monkeycode_credit / qodercn / "
+          "autoclaw / xiaohuanxiong（其余家见 research/answers/ 的登记进度）",
           file=sys.stderr)
     return 1
 
@@ -696,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--only", help="只处理一个账户 id/别名")
     s.set_defaults(func=cmd_sync)
 
-    s = sub.add_parser("credits", help="查询积分明细（余额+过期时间）；支持 workbuddy / trae / monkeycode_credit / qodercn / autoclaw")
+    s = sub.add_parser("credits", help="查询积分明细（余额+过期时间）；支持 workbuddy / trae / monkeycode_credit / qodercn / autoclaw / xiaohuanxiong")
     s.add_argument("account", nargs="?", default="workbuddy", help="账户 id，默认 workbuddy")
     s.add_argument("--all", action="store_true", help="包含已用完/已过期的条目")
     s.add_argument("--ledger", action="store_true",

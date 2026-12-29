@@ -48,7 +48,8 @@ def epoch_ms(y: int, m: int, d: int) -> int:
 
 
 def make_dump(day_key: str = "2026-10-20", remaining: float = 3629.2192,
-              expire_ms: int | None = None, packs=None) -> dict:
+              expire_ms: int | None = None, packs=None,
+              fetched_at: str = "2026-10-19T16:13:18.787Z") -> dict:
     """造一份形状与客户端扩展导出一致的 dump。"""
     if expire_ms is None:
         expire_ms = epoch_ms(2026, 10, 31)
@@ -61,7 +62,7 @@ def make_dump(day_key: str = "2026-10-20", remaining: float = 3629.2192,
             "credits": 100, "extraCredits": 100,
             "beijingDayKey": day_key}},
     }
-    payload = {"fetched_at": "2026-10-19T16:13:18.787Z", "reason": "startup",
+    payload = {"fetched_at": fetched_at, "reason": "startup",
                "results": results}
     if packs is not None:
         payload["results"]["entitlement"] = {"ok": True, "data": {
@@ -127,6 +128,37 @@ os.environ[trae_credits.CLAIM_AFTER_ENV] = "not-a-number"
 check("领取时刻写坏了不拦（宁可不改行为）",
       trae_credits.is_fresh(trae_credits.parse_dump(make_dump()), on=ON), True)
 os.environ.pop(trae_credits.CLAIM_AFTER_ENV, None)
+
+# ---------- 补采守卫：换进程也必须挡住同一张旧快照（2026-12-29） ----------
+# 实况：00:08:38 checkin 进程内的 sync 被第二道闸门拦下（dump 00:02:42 早于领取
+# 00:08:35），但 00:08:41 链路另起的 `credit.py sync --only trae` 是新进程，拿不到
+# AGENT_CREDIT_CLAIM_AFTER，把同一份旧 dump 登记成 1,609（1,933→1,609）——+50 被冲掉。
+# 领取时刻随台账落盘后，任何进程的补采都走同一道时间守卫。
+guard_data = ledger.load()
+ledger.mark_claimed(guard_data, "trae", ON, at=datetime(2026, 10, 20, 0, 8, 35))
+check("领取时刻随台账落盘",
+      ledger.state(guard_data, "trae").get("last_claim_at"), "2026-10-20 00:08:35")
+ledger.mark_claimed(guard_data, "trae", ON, at=datetime(2026, 10, 20, 18, 24, 0))
+check("同日重跑不刷新领取时刻（否则会误杀当天更早抓的有效 dump）",
+      ledger.state(guard_data, "trae").get("last_claim_at"), "2026-10-20 00:08:35")
+ledger.save(guard_data)
+check("换进程补采：早于领取的旧快照被拒",
+      trae_credits.is_fresh(trae_credits.parse_dump(
+          make_dump(fetched_at="2026-10-19T16:02:42.745Z")), on=ON), False)
+check("换进程补采：拒绝原因点名领取时刻",
+      "早于本轮领取 00:08:35" in trae_credits.freshness_refusal(
+          trae_credits.parse_dump(make_dump(fetched_at="2026-10-19T16:02:42.745Z")), on=ON), True)
+check("换进程补采：领取之后重抓的 dump 放行",
+      trae_credits.is_fresh(trae_credits.parse_dump(
+          make_dump(fetched_at="2026-10-19T16:10:00.000Z")), on=ON), True)
+# 隔天的领取时刻与今天的 dump 无关：不能拿昨天的领取时刻拦今天的快照
+ledger.state(guard_data, "trae")["last_claim_at"] = "2026-10-19 00:08:35"
+ledger.save(guard_data)
+check("昨天的领取时刻不拦今天的 dump",
+      trae_credits.is_fresh(trae_credits.parse_dump(
+          make_dump(fetched_at="2026-10-19T16:02:42.745Z")), on=ON), True)
+ledger.state(guard_data, "trae").pop("last_claim_at", None)
+ledger.save(guard_data)
 
 # dump 缺失 → 抛错而不是静默返回 0 余额
 try:

@@ -5,11 +5,12 @@
 实验组 C=on_login 时渲染层启动即自动领取（本账号 C 组实锤；autoPopupDate 在
 popup 触发的 claim settle 后写入 = 领取确实落袋）。主人当天不开 2.0 就会漏领
 （11-30 双端都没开=断签实证）。本脚本：
-  1. 2.0 已在跑 → 跳过（它自己的启动已处理当日领取）
-  2. 键鼠门禁：先等空闲（默认最多 60s），等不到才让位退出（绝不硬抢前台）
-  3. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
+  1. 本机 leveldb 已写当日签到标记 → 已领，直接跳过（不拉起；2026-12-29 新增）
+  2. 2.0 已在跑 → 跳过（它自己的启动已处理当日领取）
+  3. 键鼠门禁：先等空闲（默认最多 60s），等不到才让位退出（绝不硬抢前台）
+  4. 冷启动 2.0 → 轮询账号分区 localStorage leveldb 里 autoPopupDate==今天
      → 关掉自己拉起的实例（只杀自己的 PID 树，绝不碰主人在用的实例）
-  4. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
+  5. 轮询超时也照常关闭（可能领取失败/实验组变化/其他端已签，留给下次触发）
 输出 logs/ac2_autocheckin_last.json；退出码：0 已领/已在跑/已启动；2 不确定；
 3 让位；1 未安装/启动失败（detail 里写明已尝试的路径）。
 停用由 checkin-plan.yaml 的 autoclaw2 计划项决定（2026-12-22 起 1.0/2.0 拆开控制：
@@ -269,18 +270,32 @@ def main() -> int:
         log(f"checkin plan: {blocked}; skip (no AutoClaw2 launched)")
         _write(result)
         return 0
+    # 2026-12-29：拉起前先读一次本机当日已领标记。标记由客户端在领取时写入本机
+    # 分区 leveldb，实例关掉后仍在——有了它再冷启动一次不会有第二次领取，只会白等
+    # 一轮（链路重跑、上一轮刚签完就关了窗口、主人手动签过又退出都会命中）。
+    # 跨机器已领读不到：标记只落本机，服务端 checkin/card 要 X-Auth-Sign（token 是
+    # safeStorage 加密），按 research/SAFETY.md 不走外部直调；那种情况仍按
+    # launch → 明细采集复核，这里不假装能判。
+    already = popup_date_today()
+    if already:
+        running = proc_running(PROC)
+        result["status"] = "already_running" if running else "already"
+        result["detail"] = ("本机客户端当日已领（leveldb 有今日标记），未再拉起"
+                            + ("；2.0 实例仍在运行" if running else "；实例已关闭"))
+        log("local marker says claimed today; skip launch (running=%s)" % running)
+        _write(result)
+        return 0
     if proc_running(PROC):
         # 2026-12-09：不能无条件假设「在跑=已领」。跨夜常开的实例零点后不会
         # 重新触发 on_login 自动领取（今天主人就是 00:48 手动开才领到）。
         # 只读查 leveldb 当日 autoPopupDate：已领就确认；未领则报 needs_attention
         # 让日志/看板看得见，绝不擅自杀主人开着的实例去重启领取。
-        already = popup_date_today()
-        result["status"] = "already_running" if already else "already_running_unverified"
-        result["detail"] = "" if already else (
+        result["status"] = "already_running_unverified"
+        result["detail"] = (
             "进程在跑；本地没有今日签到标记（2.6.x 已不再落盘 autoPopupDate/"
             "zwork.checkin.records）。不重启主人实例，是否到账由链路末尾的"
             "AutoClaw 积分明细采集核对")
-        log("AutoClaw2 already running; today's local marker=" + ("seen" if already else "absent"))
+        log("AutoClaw2 already running; today's local marker=absent")
         _write(result)
         return 0
     # 2026-12-09：旧阈值 60s 太保守——主人凌晨常在用电脑（idle=0~13s），

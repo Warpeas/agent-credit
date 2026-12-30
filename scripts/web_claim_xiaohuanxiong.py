@@ -60,9 +60,17 @@ EDGE_PATHS = [
 ]
 LOGIN_HINT = re.compile(r"^(登录|注册/登录|立即登录)$")
 BALANCE = re.compile(r"可用积分\s*[:：]?\s*([\d,]+)")
-SLIDER = re.compile(r"请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证")
+# 滑块只看「拖动」这一类明确文案。2026-12-30 实测：领到 300 之后页面上仍有
+# 「安全验证」控件名（aliyunCaptcha 容器默认挂在 DOM 里），只看「安全验证」
+# 会把一次成功领取判成 MANUAL。
+SLIDER = re.compile(r"请完成安全验证|请按住滑块|拖动滑块|滑块验证")
 PENDING = "待领取"
 CLAIM_BTN = r"^领取积分$|^立即领取$|^领取$"
+# 「积分页」入口（2026-12-30 实测：领取入口在资源用量/积分页，首页只剩侧栏账户卡）。
+# 客户端与网页共用同一套页面：点侧栏「可用积分 N」进资源用量页，里面才有
+# 「每日积分待领取 / 领取」。占位符「可用积分: —」也算入口（余额还没渲染完）。
+POINTS_ENTRY = r"^可用积分\s*[:：]?\s*(?:[\d,]+|[—–-])\s*$"
+CLAIMED = r"每日积分已领取|今日积分已领取|已领取"
 # 打开页面前是否已经有同标题窗口；它是不是本自动化 profile 的窗口（命令行带
 # --user-data-dir=<PROFILE>）。主人自己浏览器的同名窗口收尾绝不关。
 _had_window = False
@@ -180,9 +188,9 @@ def main() -> int:
     # 「登录 / 注册/登录」的站点按钮。
     if not has(text, names, r"可用积分|今日积分待领取|领取积分|当前方案|个人免费版"):
         hint = ("页面只有登录入口" if any(LOGIN_HINT.match(n.strip()) for n in names)
-                else "没有登录态证据")
+                else "没有登录态证据（页面正文为空=可能没渲染出来，2026-12-30 实测过这种空白窗口）")
         log(f"登录态失效：{hint}")
-        print("NEED_LOGIN: 网页登录态失效，转桌面客户端兜底", flush=True)
+        print("NEED_LOGIN: 网页登录态失效或页面空白，转桌面客户端兜底", flush=True)
         _cleanup(proc)
         return 3
     log("登录态有效")
@@ -195,31 +203,42 @@ def main() -> int:
         click(r"^账户$", r"待领取|领取|积分", expect_seconds=8, wait=8)
         text, names = snapshot()
 
+    # 2026-12-30：领取入口在积分页（资源用量），首页只剩侧栏账户卡。
+    # 首页找不到入口时先点「可用积分 N」进积分页再看一次；进不去就如实放弃，
+    # 绝不盲点（留住「没找到入口」这个结论，交给客户端兜底）。
+    if not has(text, names, CLAIM_BTN) and not has(text, names, PENDING) \
+            and not has(text, names, CLAIMED) and has(text, names, POINTS_ENTRY):
+        log("首页没有领取入口，进积分页（点侧栏「可用积分」）")
+        click(POINTS_ENTRY, r"资源用量|积分构成|每日积分|领取|待领取",
+              expect_seconds=12, wait=12)
+        text, names = snapshot()
+        before = balance_of(text) if balance_of(text) is not None else before
+
     if has(text, names, CLAIM_BTN) or has(text, names, PENDING):
         log("发现「今日积分待领取」，用真实 SendInput 点「领取积分」")
         ok, detail, after_text = click(
             CLAIM_BTN, r"积分已到账|已领取|领取成功|安全验证|滑块|" + PENDING, expect_seconds=20)
-        if SLIDER.search(after_text or ""):
-            log("点击后弹出滑块安全验证：停手交人工（不模拟/不绕过验证）")
-            print("MANUAL: 网页端弹出滑块安全验证，请人工拖动完成后重试；"
-                  "本脚本不模拟/不绕过验证", flush=True)
-            _cleanup(proc)
-            return 2
         text, names = snapshot()
-        if SLIDER.search(text):
-            print("MANUAL: 网页端弹出滑块安全验证，请人工拖动完成后重试；"
-                  "本脚本不模拟/不绕过验证", flush=True)
-            _cleanup(proc)
-            return 2
         after = balance_of(text)
         gained = (after - before) if (after is not None and before is not None) else None
         claimed = (not has(text, names, CLAIM_BTN)) and (not has(text, names, PENDING))
-        if claimed or (gained is not None and gained > 0) or has(text, names, r"积分已到账|已领取"):
+        succeeded = (claimed or (gained is not None and gained > 0)
+                     or has(after_text or "", [], r"积分已到账|已领取|领取成功")
+                     or has(text, names, r"积分已到账|已领取|领取成功"))
+        # 先判成功、再判滑块：领到 300 后页面上仍可能挂着「安全验证」控件名
+        # （2026-12-30 00:05 就是这样把一次成功领取误判成 MANUAL 的）。
+        if succeeded:
             amount = gained if (gained is not None and gained > 0) else DAILY
             log(f"领取已确认：余额 {before} → {after}（+{amount}）")
             print(f"[granted] {amount}", flush=True)
             _cleanup(proc)
             return 0
+        if SLIDER.search(after_text or "") or SLIDER.search(text):
+            log("点击后弹出滑块安全验证：停手交人工（不模拟/不绕过验证）")
+            print("MANUAL: 网页端弹出滑块安全验证，请人工拖动完成后重试；"
+                  "本脚本不模拟/不绕过验证", flush=True)
+            _cleanup(proc)
+            return 2
         log(f"点击后仍未确认领取（{detail}）")
         print("PENDING: 已点「领取积分」但没确认到账，人工核对后 "
               f"credit record xiaohuanxiong claimed {DAILY}", flush=True)

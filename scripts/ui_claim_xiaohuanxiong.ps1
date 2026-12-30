@@ -43,7 +43,11 @@ $grantDay = [datetime]::ParseExact($Today, "yyyy-MM-dd", $null)
 $expectedExpiry = $grantDay.AddDays(6).ToString("MM-dd")
 $patterns = @($ProcessMatch.Split("|") | Where-Object { $_ })
 # 「领取积分」按钮的控件名（2026-12-19：兼容签到文案的几种写法）
-$ClaimPattern = "^(领取积分|立即签到|签到领取|签到领积分)$"
+$ClaimPattern = "^(领取积分|立即签到|签到领取|签到领积分|领取)$"
+# 积分页入口（2026-12-30 实测：领取入口已从首页挪到「资源用量/积分页」，
+# 首页只剩侧栏账户卡）。点「可用积分 N」进积分页；余额未渲染完的占位符
+# 「可用积分: —」同样算入口。
+$PointsEntryPattern = "^可用积分\s*[:：]?\s*([\d,]+|[—–-])\s*$"
 
 # 1) 附加到已运行的主窗口（绝不启动、绝不重启客户端）
 $proc = $null
@@ -138,7 +142,7 @@ $body = $state.body
 function Test-AlreadyClaimed {
     if ([regex]::Match($body, $entryPattern).Success) { return $true }
     if ($body -match "积分已到账") { return $true }
-    if ($body -match "今日积分已领取|已领取|今日已领") {
+    if ($body -match "每日积分已领取|今日积分已领取|已领取|今日已领") {
         $btn = Find-ClaimElement $ClaimPattern $true
         if (-not $btn) { return $true }
     }
@@ -159,9 +163,38 @@ if (Test-AlreadyClaimed) {
     Save-Result "already" ("客户端显示今日积分已领取（未在明细匹配到今日 +$ExpectedAmount 条目，按界面「已领取」态判成功）[granted] $ExpectedAmount")
 }
 
+# 4.5) 入口在积分页（2026-12-30 实测：首页已没有「领取积分」，入口挪到
+#      「资源用量/积分页」）。首页认不出待领取就先点「可用积分 N」进去再看一次；
+#      进不去就如实放弃，不盲点。只点账户卡，绝不点领取/兑换以外的任何东西。
+$claimBtn = Find-ClaimElement $ClaimPattern $true
+if (-not $claimBtn) {
+    $pointsEntry = Find-ClaimElement $PointsEntryPattern $true
+    if ($pointsEntry) {
+        Write-Output ("#points: 首页没有领取入口，点「" + $pointsEntry.Current.Name + "」进积分页")
+        $opened = Click-ElementHuman $pointsEntry $proc.MainWindowHandle
+        if (-not $opened) { $opened = Invoke-Element $pointsEntry }
+        if ($opened) {
+            Start-Sleep -Milliseconds 1500
+            $state = Read-Body
+            $names = $state.names
+            $body = $state.body
+            if ($body -match "请完成安全验证|请按住滑块|拖动滑块|滑块验证|安全验证") {
+                Save-Result "manual" ("需要人工处理：客户端弹出滑块安全验证，请在客户端里拖动滑块完成领取（本脚本不模拟/不绕过验证）。完成后再执行 credit.py record xiaohuanxiong claimed $ExpectedAmount 入账")
+            }
+            if (Test-AlreadyClaimed) {
+                $entry = [regex]::Match($body, $entryPattern)
+                if ($entry.Success) {
+                    Save-Result "ok" ("积分页确认明细：$Today 00:00 发放 +$ExpectedAmount，有效期至 $expectedExpiry 24:00 [granted] $ExpectedAmount")
+                }
+                Save-Result "already" ("积分页显示今日积分已领取 [granted] $ExpectedAmount")
+            }
+            $claimBtn = Find-ClaimElement $ClaimPattern $true
+        }
+    }
+}
+
 # 5) 待领取 → UIA 定位「领取积分」+ SendInput 真实点击（与网页端同一份输入层）；
 #    随后只判断「出滑块」或「已领取」，不判定其他成功
-$claimBtn = Find-ClaimElement $ClaimPattern $true
 if ($claimBtn) {
     $how = "UIA 定位 + SendInput 拟人点击"
     if (-not (Click-ElementHuman $claimBtn $proc.MainWindowHandle)) {

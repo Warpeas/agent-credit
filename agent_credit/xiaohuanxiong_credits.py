@@ -62,6 +62,9 @@ PROC_NAMES = RECIPES[ACCOUNT]["process"]
 PS = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden"]
 # 主人在敲键/动鼠标时不抢前台（与 autoclaw_credits_ui_capture2.py 同一个阈值）
 MIN_IDLE_SECONDS = 8
+# 采集失败后的重试（2026-12-30：页面/明细异步渲染，一次没点到入口不代表采不到）
+CAPTURE_RETRIES = 2
+CAPTURE_RETRY_GAP = 8
 # 页面写「有效期 7 天」= 含领取当天共 7 个自然日，清零落在第 7 天 23:59。
 # 实测：12-22 发放 → 「2026-12-28 23:59 · 12-22 发放」清零，所以到期日 = 发放日 + 6。
 EXPIRY_OFFSET_DAYS = 6
@@ -446,16 +449,14 @@ def _read_capture_file() -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def capture(launch_if_needed: bool = True, wait: int = 45) -> dict[str, Any]:
-    """跑一次只读采集，落盘并返回采集结果（status/names/panel_open…）。"""
-    idle = _idle_seconds()
-    if idle < MIN_IDLE_SECONDS:
-        payload = {"status": "busy_owner", "captured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                   "detail": f"主人在用电脑（idle={idle}s），本轮不采集、不抢前台", "names": []}
-        log(payload["detail"])
-        _write_capture(payload)
-        return payload
+def capture(launch_if_needed: bool = True, wait: int = 45,
+            retries: int = CAPTURE_RETRIES) -> dict[str, Any]:
+    """跑一次只读采集，落盘并返回采集结果（status/names/panel_open…）。
 
+    失败（pending/notfound/blocked）按 CAPTURE_RETRY_GAP 秒间隔重试 retries 次：
+    2026-12-30 实测页面/明细是异步渲染的，一次没点到入口不代表采不到。空闲闸门
+    每次重试前都复查——主人回来用电脑就立刻让位（busy_owner），不抢前台。
+    """
     if not SCRIPT_CAPTURE.is_file():
         raise SystemExit(f"缺少采集脚本 {SCRIPT_CAPTURE}")
 
@@ -469,16 +470,37 @@ def capture(launch_if_needed: bool = True, wait: int = 45) -> dict[str, Any]:
         log("已启动小浣熊客户端")
         time.sleep(2)
 
-    CAPTURE.unlink(missing_ok=True)
-    cmd = PS + ["-File", str(SCRIPT_CAPTURE), "-OutFile", str(CAPTURE),
-                "-ProcessMatch", "|".join(PROC_NAMES), "-WaitSeconds", str(int(wait))]
-    rc, _out = trace.stream(cmd, label="xiaohuanxiong_credits", timeout=int(wait) + 60,
-                            cwd=str(ROOT))
-    payload = _read_capture_file()
-    if payload is None:
-        payload = {"status": "failed", "captured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                   "detail": f"采集脚本没写出结果（rc={rc}）", "names": []}
-        _write_capture(payload)
+    payload: dict[str, Any] = {}
+    for attempt in range(int(retries) + 1):
+        if attempt:
+            time.sleep(CAPTURE_RETRY_GAP)
+        idle = _idle_seconds()
+        if idle < MIN_IDLE_SECONDS:
+            payload = {"status": "busy_owner",
+                       "captured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                       "detail": f"主人在用电脑（idle={idle}s），本轮不采集、不抢前台",
+                       "names": []}
+            log(payload["detail"])
+            _write_capture(payload)
+            break
+
+        # 每轮都先删旧结果：脚本中途崩掉不写 OutFile 时，不能拿上一轮的 ok 冒充
+        CAPTURE.unlink(missing_ok=True)
+        cmd = PS + ["-File", str(SCRIPT_CAPTURE), "-OutFile", str(CAPTURE),
+                    "-ProcessMatch", "|".join(PROC_NAMES), "-WaitSeconds", str(int(wait))]
+        rc, _out = trace.stream(cmd, label="xiaohuanxiong_credits", timeout=int(wait) + 60,
+                                cwd=str(ROOT))
+        payload = _read_capture_file()
+        if payload is None:
+            payload = {"status": "failed",
+                       "captured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                       "detail": f"采集脚本没写出结果（rc={rc}）", "names": []}
+            _write_capture(payload)
+        if str(payload.get("status")) == "ok":
+            break
+        if attempt < int(retries):
+            log(f"采集未成功（{payload.get('status')}）：{payload.get('detail')}；"
+                f"{CAPTURE_RETRY_GAP}s 后重试 {attempt + 1}/{retries}")
 
     if launched:
         # 只关本次拉起的实例；主人原本开着的客户端绝不动（差集为空就放弃）

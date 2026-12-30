@@ -45,7 +45,7 @@ _DIRS = (RESULT_DIR, LEDGER_DIR, FLOW_DIR, RAW_DIR)
 _STATUS_LABELS = {
     "ok": "成功",
     "pending": "待处理 / 未确认",
-    "manual": "需人工",
+    "manual": "待处理 / 需人工",
     "failed": "失败",
     "login_expired": "登录态失效",
     "skipped": "跳过",

@@ -6,7 +6,7 @@ MiniMax 12-22 实况：先 [unconfirmed] 再 UI 兜底成功（[granted] + [ok] 
 """
 from __future__ import annotations
 
-from agent_credit.checkin import _unconfirmed_final
+from agent_credit.checkin import _manual_line, _unconfirmed_final
 
 UNCONFIRMED_THEN_FAIL = """\
 [claim] HTTP 200
@@ -36,3 +36,20 @@ def test_unconfirmed_cleared_when_ui_fallback_succeeded() -> None:
 
 def test_no_marker_is_empty() -> None:
     assert _unconfirmed_final("[already] 今日已签到\n[granted] 1000\n") == ""
+
+
+MANUAL_SLIDER = """\
+[15:31] #click: sendinput 已点击「领取积分」
+[15:33] MANUAL: 网页端弹出滑块安全验证，请人工拖动完成后重试；本脚本不模拟/不绕过验证
+"""
+
+
+def test_manual_marker_keeps_manual() -> None:
+    """2026-12-30 实况：卡在滑块 = 需要人工，不能被客户端兜底的 failed 盖掉。"""
+    detail = _manual_line(MANUAL_SLIDER)
+    assert detail.startswith("网页端弹出滑块安全验证")
+    assert "MANUAL:" not in detail
+
+
+def test_manual_marker_absent() -> None:
+    assert _manual_line("[already] 今日已领取\n[granted] 300\n") == ""

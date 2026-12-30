@@ -196,6 +196,16 @@ def _marker_line(out: str, tag: str) -> str:
     return ""
 
 
+def _manual_line(out: str) -> str:
+    """外部脚本的 `MANUAL: ...` 契约：需要人工处理（如滑块验证），不是失败。
+
+    有这行就别再回落到 UI 兜底：兜底那一路多半也点不动（例如今天已经领过、
+    按钮已消失），最后只会冒出一条 failed 把 manual 盖掉。
+    """
+    line = _marker_line(out, "MANUAL:")
+    return line.split("MANUAL:", 1)[1].strip() if line else ""
+
+
 def _unconfirmed_final(out: str) -> str:
     """[unconfirmed] 是否仍是最终结论（之后没有成功标记）。
 
@@ -393,6 +403,15 @@ def checkin(
                     acc, data, on, detail,
                     override=_parse_granted(out),
                     already=already))
+                continue
+            manual = _manual_line(out)
+            if manual:
+                # 2026-12-30 实况：小浣熊网页端点了「领取积分」后弹出滑块，脚本按红线
+                # 停手并打 MANUAL；随后客户端兜底因为「已领过、找不到按钮」报 failed，
+                # 把 manual 覆盖成失败。卡在滑块不是故障、也不是「已失败」——它是
+                # 需要人工拖一次，本轮到这里就停（仍会如实入账，由对账负责）。
+                results.append(CheckinResult(acc["id"], acc["name"], "manual", manual))
+                trace.note(f"{acc['name']} 需要人工处理（外部命令）：{manual}", label=tag)
                 continue
             if "未配置 command" in detail or "外部命令已跳过" in detail:
                 if mode != "ui":

@@ -27,6 +27,14 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 # 输入层（DPI 感知、UIA 定位、SendInput 拟人点击、窗口置前/回屏）全在这里
 . (Join-Path $PSScriptRoot "visible_input_lib.ps1")
+# 共享弹窗规则（单一事实源 popup_rules.json）
+. (Join-Path $PSScriptRoot "common_popup.ps1")
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class XhsPopupKey {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+"@
 
 function Save-Result([string]$status, [string]$detail) {
     $payload = @{ status = $status; detail = $detail } | ConvertTo-Json -Compress
@@ -128,11 +136,44 @@ function Read-Body {
     return @{ names = $ns; body = ($ns -join "`n") }
 }
 
+# 2027-01-01：启动弹窗（如「小浣熊年度总结 / 我的 2026 × 小浣熊」遮罩）会吞掉
+# 「领取积分」点击——01:40 那轮 UIA 点了按钮却 25s 无变化，关掉弹窗后一次即到账。
+# UIA 控件名优先；没有明确关闭控件名时按 ESC 兜底，绝不盲点猜坐标。
+function Close-PopupModals {
+    for ($round = 1; $round -le 2; $round++) {
+        $state = Read-Body
+        $objs = @($state.names | ForEach-Object { @{ text = $_; x = -1; y = -1; w = 0; h = 0 } })
+        $hit = Find-PopupOverlay $objs
+        if (-not $hit) { return $false }
+        $closeName = [regex]::Escape($hit.Kind)
+        $btn = Find-ClaimElement ("^" + $closeName + "$") $true
+        if (-not $btn) {
+            $btn = Find-ClaimElement '^(关闭|跳过|我知道了|以后再说|稍后再说|不再提示)$' $true
+        }
+        if ($btn) {
+            Write-Output ("#popup: 关闭「" + $hit.Marker.text + "」via「" + $btn.Current.Name + "」")
+            [void](Click-ElementHuman $btn $proc.MainWindowHandle)
+        } else {
+            Write-Output ("#popup: 「" + $hit.Marker.text + "」无关闭控件名，ESC 兜底")
+            [XhsPopupKey]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 60
+            [XhsPopupKey]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)
+        }
+        Start-Sleep -Milliseconds 1200
+        $after = Read-Body
+        if (-not (Find-PopupMarker @($after.names | ForEach-Object { @{ text = $_; x = -1; y = -1; w = 0; h = 0 } }))) {
+            return $true
+        }
+    }
+    return $false
+}
+
 # 今日 +N 发放条目（旧明细信号，领取后积分明细里仍应出现）
 $entryPattern = "每日积分发放\s*\n" + [regex]::Escape($Today) +
     "\s+00:00\s*·\s*有效期至\s+" + [regex]::Escape($expectedExpiry) +
     "\s+24:00\s*\n\+" + [regex]::Escape([string]$ExpectedAmount) + '(?:\s|$)'
 
+[void](Close-PopupModals)
 $state = Read-Body
 $names = $state.names
 $body = $state.body
@@ -167,6 +208,13 @@ if (Test-AlreadyClaimed) {
 #      「资源用量/积分页」）。首页认不出待领取就先点「可用积分 N」进去再看一次；
 #      进不去就如实放弃，不盲点。只点账户卡，绝不点领取/兑换以外的任何东西。
 $claimBtn = Find-ClaimElement $ClaimPattern $true
+if (-not $claimBtn) {
+    [void](Close-PopupModals)
+    $state = Read-Body
+    $names = $state.names
+    $body = $state.body
+    $claimBtn = Find-ClaimElement $ClaimPattern $true
+}
 if (-not $claimBtn) {
     $pointsEntry = Find-ClaimElement $PointsEntryPattern $true
     if ($pointsEntry) {

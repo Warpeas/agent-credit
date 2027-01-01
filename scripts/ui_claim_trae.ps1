@@ -41,6 +41,7 @@ param(
 )
 if ($Foreground) { $Offscreen = $false }
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "common_popup.ps1")
 $logPath = "$root\logs\ps1_trae.log"
 function Log($m){ $s=(Get-Date -Format "HH:mm:ss")+" "+$m; try{[System.IO.File]::AppendAllText($logPath,$s+"`n",(New-Object System.Text.UTF8Encoding($false)))}catch{}; Write-Output $s }
 
@@ -112,6 +113,10 @@ public static class Cap32 {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  // 2026-12-27：OCR 前先确认窗口还活着。客户端在冷启动/被上层关窗时会重建或销毁
+  // 句柄，此时 PrintWindow / CopyFromScreen 抛「The handle is invalid」——在
+  // $ErrorActionPreference=Stop 下是终止错误，整轮签到就此 FATAL 退出。
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
   // 2026-10-11: needed by Find-TargetWindow. Electron 客户端同 pid 下会有
   // Chrome_WidgetWin_0 这类「推广/活动」辅助窗口（实测 Trae 也有，空标题、
   // 渲染前纯黑、尺寸随内容变），只按面积选窗必然翻车（LobsterAI 10-03 踩过）。
@@ -506,7 +511,21 @@ function Restore-HiddenTraeWindow {
 # 轻量 OCR 来区分模式。Get-QuickOcrText 不依赖全局 $hwnd/$winW，
 # 只对传入句柄做一次 PrintWindow + OCR，返回文本行数组（已去空白）。
 function Get-QuickOcrText([IntPtr]$h) {
+    # 2026-12-27：选窗阶段的轻量 OCR 必须抗崩溃——这段调用发生在
+    # Invoke-TraeWindowClaim 之外（只有文件头的 trap 兜底 = 一旦抛错就是整轮
+    # FATAL failed 退出）。窗口在枚举后的几秒里被关掉/重建时，建图、PrintWindow、
+    # OCR 任一环都会抛「The handle is invalid」，这里统一吞成「空帧」。
     if ($h -eq [IntPtr]::Zero) { return @() }
+    if (-not [Cap32]::IsWindow($h)) { return @() }
+    try {
+        return @(Invoke-QuickOcrCore $h)
+    } catch {
+        [void](Log ("window-scan: 该窗口捕获失败，按空帧处理（" + $_.Exception.Message + "）"))
+        return @()
+    }
+}
+
+function Invoke-QuickOcrCore([IntPtr]$h) {
     $r = New-Object Cap32+RECT
     [Cap32]::GetWindowRect($h, [ref]$r) | Out-Null
     $w = $r.Right - $r.Left
@@ -748,17 +767,40 @@ function Get-OcrLines {
     # 内容（PoC 实测）——PrintWindow 抓到空白帧时重试（2s 间隔，上限 30s），
     # 且绝不走 CopyFromScreen 兜底：屏外坐标的屏幕捕获拍到的是用户屏幕内容。
     $bmp = $null
+    # 2026-12-27：窗口句柄失效/尺寸异常时直接返回空帧。客户端冷启动期间会重建
+    # 主窗口（旧句柄 IsWindow=false），此时 New-Object Bitmap / PrintWindow /
+    # CopyFromScreen 全是终止错误 —— 以前靠外层 trap 收尾，表现为「签到跑到一半
+    # 崩掉」；现在降级成空帧，由候选循环与判据自然降级。
+    if ($hwnd -eq [IntPtr]::Zero -or -not [Cap32]::IsWindow($hwnd)) {
+        [void](Log "step: 目标窗口已失效，跳过本次 OCR")
+        return @()
+    }
+    if ($winW -le 0 -or $winH -le 0) { return @() }
     # 2026-10-30：上限 15→5（30s→8s）。持续空白帧多等也自愈不了，反而吃光外层预算。
     $maxTry = 1
     if ($Offscreen) { $maxTry = 5 }
     for ($tryN = 1; $tryN -le $maxTry; $tryN++) {
-        $bmp = New-Object System.Drawing.Bitmap($winW, $winH)
+        try {
+            $bmp = New-Object System.Drawing.Bitmap($winW, $winH)
+        } catch {
+            [void](Log ("step: 建图失败（窗口尺寸 " + $winW + "x" + $winH + "）: " + $_.Exception.Message))
+            return @()
+        }
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         # 2026-12-11：前台模式必须优先 CopyFromScreen。Trae 3.x 的账户菜单/签到卡片
         # 是合成层 overlay，PrintWindow(PW_RENDERFULLCONTENT) 抓不到菜单内容——旧实现
         # 先 PrintWindow、非空白就不再兜底，导致菜单明明展开却 OCR 不到「每日签到」。
         if (-not $Offscreen) {
-            $g.CopyFromScreen($winX, $winY, 0, 0, $bmp.Size)
+            try {
+                $g.CopyFromScreen($winX, $winY, 0, 0, $bmp.Size)
+            } catch {
+                # 2026-12-27：前台抓屏在这里抛「The handle is invalid」是实锤过的
+                # （12-24 日志）。窗口在这一瞬间被销毁/重建，绝不能让终止错误带崩整轮。
+                [void](Log ("step: 抓屏失败（窗口可能已关闭）: " + $_.Exception.Message))
+                try { $g.Dispose() } catch { }
+                try { $bmp.Dispose() } catch { }
+                return @()
+            }
             $g.Dispose()
             break
         }
@@ -775,6 +817,10 @@ function Get-OcrLines {
             Start-Sleep -Seconds 2
         }
     }
+    # 2026-12-27：位图编码 / WinRT OCR 也统一兜底。位图尺寸虽已校验，但窗口在这
+    # 期间被销毁、或 OCR 引擎临时不可用（0x88982F50 之类）都会抛终止错误；失败即
+    # 返回空帧，让候选循环继续降级，而不是让整轮 FATAL 掉。
+    try {
     $ms = New-Object System.IO.MemoryStream
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     # 保留同一帧，供像素级定位（黑底白字按钮 OCR 漏检，只能靠像素找）
@@ -829,6 +875,11 @@ function Get-OcrLines {
         $lines += @{ text = $text; x = $minX; y = $minY; w = ($maxX - $minX); h = ($maxY - $minY); words = $wds }
     }
     return $lines
+    } catch {
+        try { if ($bmp) { $bmp.Dispose() } } catch { }
+        [void](Log ("step: 帧编码/OCR 失败，按空帧处理: " + $_.Exception.Message))
+        return @()
+    }
 }
 
 function Find-Line($lines, [string]$needle) {
@@ -1046,6 +1097,13 @@ $RE_CARD_FREE    = '免费用户签到得\s*(\d+)\s*积分'
 $RE_CARD_CLAIMED = '^\s*已\s*领\s*取\s*$'
 $RE_ALREADY  = '升级会员立即获得|立即升级'
 $RE_SIGNBTN  = '^签到$'
+# 2027-01-01：IDE/Code 新界面形态 + 右上「Agent ↗」切换按钮 + 文件夹信任弹窗。
+# 12-31 00:07 sync 以「带仓库目录」冷启动后，客户端记住了 IDE 形态；签到脚本只在
+# Agent 首页找账户条，于是 13 个候选点全空炮。判据集中在这里供 test_trae_states.py 回归。
+$RE_IDE_FORM    = '资源管理器|大纲|时间线|Open\s*Folder'
+$RE_AGENT_BTN   = '^Agent\s*/?$'
+$RE_TRUST_MODAL = '是否信任这些文件夹'
+$RE_TRUST_BTN   = '^(信任文件夹|暂不信任)$'
 
 # 刚领取那一帧卡片上的实发额度：「已获得100积分」。返回 0 表示没读到。
 function Find-Granted($lines) {
@@ -1595,6 +1653,16 @@ function Close-AdOverlays {
     $adSeen = $false
     for ($layer = 1; $layer -le 4; $layer++) {
         $adLines = @(Get-OcrLines)
+        # 2027-01-01：共享弹窗规则（模态遮罩：信任弹窗/年度总结/新用户专享等），
+        # 必须「强标记 + 明确关闭控件」才点，避免误关签到卡或窗口系统关闭按钮。
+        $popup = Find-PopupOverlay $adLines $winW $winH
+        if ($popup -and $popup.Close) {
+            $cl = $popup.Close
+            [void](Log ("popup-overlay: 关闭「" + $popup.Marker.text + "」via「" + $popup.Kind + "」@" + ($cl.x + [int]($cl.w / 2)) + "," + ($cl.y + [int]($cl.h / 2))))
+            [void](Click-At ($cl.x + [int]($cl.w / 2)) ($cl.y + [int]($cl.h / 2)) -SkipSynth)
+            Start-Sleep -Milliseconds 900
+            continue
+        }
         $marker = Find-AdMarker $adLines
         if (-not $marker) {
             # 广告文案消失就是关闭成功；此时 $marker 为 null，绝不能拿全窗其它 x
@@ -1735,6 +1803,97 @@ function Find-EntryWord($lines, [string[]]$needles) {
 
 function New-TraeClaimResult([string]$Status, [string]$Detail, [int]$Amount = 0) {
     return [pscustomobject]@{ Status = $Status; Detail = $Detail; Amount = $Amount }
+}
+
+# ── 2026-12-27：客户端形态识别 + 就绪等待 ─────────────────────────────────────
+# Trae CN 3.4.4x 每次拉起落到的界面形态不固定，锚点位置完全不同（见各函数注释）：
+#   agent   ：Agent 首页（左侧栏 + 左下「Yina 免费」账户条）→ 入口在账户条菜单
+#   ide     ：IDE/Code 窗（顶部「文件/编辑/查看」菜单，无左下账户条）→ 入口在右上头像
+#   welcome ：项目选择欢迎页（打开文件夹/新建项目/最近），本来就没有签到入口
+#   update  ：只剩菜单栏 + 「新版本就绪，重启打开」占位页，同样没有入口
+# 判别只读一帧 OCR：有左下账户条 = agent（优先），有菜单栏 = ide，其余按文案分。
+function Get-TraeForm($lines) {
+    if (-not $lines -or $lines.Count -eq 0) { return 'unknown' }
+    $joined = (@($lines | ForEach-Object { $_.text }) -join " ")
+    foreach ($l in $lines) {
+        if (-not $l.text) { continue }
+        # 账户条恒定在左下（x < 35%W、y > 80%H）；放大卡片里也有「免费」，靠坐标分开
+        if ($l.y -lt [int]($winH * 0.80) -or $l.x -ge [int]($winW * 0.35)) { continue }
+        if ($l.text -match 'Yina|用户\s*\d+|免费|Free') { return 'agent' }
+    }
+    if ($joined -match '每日签到|每日领|立即签到') { return 'agent' }
+    # 欢迎/更新页常带菜单栏，必须先排除，否则会被下面的 IDE 判据吞掉。
+    if ($joined -match '打开文件夹|新建项目|最近打开|欢迎使用') { return 'welcome' }
+    if ($joined -match '新版本就绪|重启打开|重启以更新') { return 'update' }
+    # 2027-01-01：新版 IDE 形态顶部是「IDE / agent-credit / Agent ↗」，左侧是
+    # 「资源管理器」文件树，没有旧版「文件（F）|编辑（E）」菜单栏。
+    if ($joined -match '文件\s*（F）|编辑\s*（E）|' + $RE_IDE_FORM) { return 'ide' }
+    if ($joined -match 'Build With TRAE|新建任务|TRAE\s*宝') { return 'agent' }
+    return 'unknown'
+}
+
+# 2027-01-01：IDE 形态自动切到 Agent 视图。
+# 右上绿色「Agent ↗」按钮是 SPA 路由，点完会重建主窗口（新 hwnd + 更大尺寸），
+# 且可能弹出「是否信任这些文件夹？」模态框。因此只负责切换并回报 'switch'，
+# 由外层候选循环重新枚举窗口后走正常签到流程（避免在旧 hwnd 上继续盲点）。
+function Invoke-IdeToAgentSwitch($lines) {
+    $btn = $null
+    foreach ($l in $lines) {
+        if (-not $l.text) { continue }
+        if ($l.x -lt [int]($winW * 0.60) -or $l.y -gt [int]($winH * 0.12)) { continue }
+        if ($l.text -match $RE_AGENT_BTN) { $btn = $l; break }
+    }
+    if (-not $btn) {
+        return @{ ok = $false; detail = 'IDE 形态下未找到右上「Agent ↗」按钮' }
+    }
+    $bx = $btn.x + [int]($btn.w / 2)
+    $by = $btn.y + [int]($btn.h / 2)
+    [void](Log ("form-switch: 检测到 IDE 形态，点右上「Agent ↗」@" + "$bx,$by"))
+    [void](Click-At $bx $by -SkipSynth)
+    Start-Sleep -Seconds 4
+    # 切换后可能弹「是否信任这些文件夹？」；不处理它后续 OCR/点击全被遮罩吞掉。
+    $after = @(Get-OcrLines)
+    foreach ($l in $after) {
+        if ($l.text -match $RE_TRUST_MODAL) {
+            $trustBtn = $null
+            foreach ($b in $after) {
+                if ($b.text -match $RE_TRUST_BTN) { $trustBtn = $b; break }
+            }
+            if ($trustBtn) {
+                $tx = $trustBtn.x + [int]($trustBtn.w / 2)
+                $ty = $trustBtn.y + [int]($trustBtn.h / 2)
+                [void](Log ("form-switch: 关闭信任弹窗，点「" + $trustBtn.text + "」@" + "$tx,$ty"))
+                [void](Click-At $tx $ty -SkipSynth)
+                Start-Sleep -Seconds 2
+            }
+            break
+        }
+    }
+    return @{ ok = $true; detail = 'IDE 形态已自动切换到 Agent 视图' }
+}
+
+# 冷启动 16s 时界面常常只画出了菜单栏和任务列表，左下账户条还没渲染：12-27 10:49
+# 那轮就是这样——同形态、同尺寸窗口在 12-26 有「Yina 免费」一次点中，12-27 没有，
+# 于是 13 个账户条候选全部空点、白烧 80s 后 pending。这里按形态轮询等就绪。
+function Wait-TraeReady([int]$TimeoutSec = 45) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $lastForm = ''
+    while ($true) {
+        $ls = @(Get-OcrLines)
+        $form = Get-TraeForm $ls
+        # agent / ide 都是「界面已渲染、锚点可能到位」的可用形态；welcome/update/
+        # unknown 继续等，等到超时再如实上报（不再拿它们盲点）。
+        if ($form -eq 'agent' -or $form -eq 'ide') {
+            if ($form -ne $lastForm) { [void](Log ("step: 客户端已就绪，形态=" + $form)) }
+            return @{ Form = $form; Lines = $ls }
+        }
+        if ($form -ne $lastForm) {
+            [void](Log ("step: 等客户端就绪（当前形态=" + $form + "，上限 " + $TimeoutSec + "s）"))
+            $lastForm = $form
+        }
+        if ((Get-Date) -ge $deadline) { return @{ Form = $form; Lines = $ls } }
+        Start-Sleep -Seconds 3
+    }
 }
 
 # ── 2026-12-09：新版「每日签到卡片」路线 ────────────────────────────────────────
@@ -1966,9 +2125,27 @@ function Invoke-TraeWindowClaim {
         Start-Sleep -Seconds 2
         [void](Log "step: OCR 首页")
 
-$lines = Get-OcrLines
-Dump-Ocr $lines "trae-home"
-Save-Shot "01-home"
+        # 2026-12-27：先等界面就绪再找锚点（冷启动早期账户条还没渲染，盲点全是空炮，
+        # 见 Wait-TraeReady 注释）。拿到的那一帧直接当首页帧用，省一次截图+OCR。
+        $ready = Wait-TraeReady 30
+        $form = [string]$ready.Form
+        $lines = @($ready.Lines)
+        Dump-Ocr $lines "trae-home"
+        Save-Shot "01-home"
+        if ($form -eq 'ide') {
+            $sw = Invoke-IdeToAgentSwitch $lines
+            if ($sw.ok) {
+                return New-TraeClaimResult 'switch' $sw.detail
+            }
+            return New-TraeClaimResult 'pending' ("IDE 形态未能切换到 Agent 视图：" + $sw.detail)
+        }
+        if ($form -eq 'welcome' -or $form -eq 'update') {
+            # 欢迎页 / 待重启更新页本来就没有签到入口：早退，把时间留给下一个候选窗口，
+            # 也避免在空页面上点 13 个账户条候选（各约 6s）。
+            $peekF = (@($lines | Where-Object { $_.text } | Select-Object -First 8 | ForEach-Object { $_.text }) -join "/")
+            $why = if ($form -eq 'welcome') { '欢迎页/项目选择页，无签到入口' } else { '待重启更新的占位页，无签到入口' }
+            return New-TraeClaimResult 'pending' ("客户端停在「" + $why + "」形态；换下一个候选或重启客户端后重试；页面: " + $peekF)
+        }
 
 # 1) 首页就看得见签到入口？
 $entry = Find-EntryWord $lines $clickWords
@@ -2079,6 +2256,14 @@ if (-not $entry) {
     }
     # 旧版兜底点保留
     & $addCand ([int]($winW * 0.028)) ([int]($winH * 0.972)) "geo-old"
+
+    # 2026-12-27：ide 形态（顶部菜单 + 右上头像）根本没有左下账户条，13 个候选全是
+    # 空点（每个约 6s）。只保留 geo-primary 一次机会——它是 12-11 实测「漏检 Yina 时
+    # 单点即开菜单」的那个点，也能兜住「OCR 漏读账户条被误判成 ide」的 agent 窗；
+    # 之后立刻走下方「IDE 窗兜底点头像」（Find-TopBalance / 0.78W）路线。
+    if ($form -eq 'ide') {
+        $candidates = @($candidates | Where-Object { $_.why -eq 'geo-primary' })
+    }
 
     $ci = 0
     $triedStages = New-Object System.Collections.ArrayList
@@ -2462,6 +2647,7 @@ $claimQueue = New-Object System.Collections.ArrayList
 $queuedHandles = @{}
 $processedHandles = @{}
 $candidateIndex = 0
+$switchCount = 0
 $lastDetail = ''
 
 # 选中的窗口固定排第一；其余候选按面积降序。新还原的隐藏窗口也会走同一入队规则。
@@ -2504,6 +2690,26 @@ while ($true) {
         $result = New-TraeClaimResult 'failed' 'Invoke-TraeWindowClaim 返回值污染或缺失'
     } else {
         $result = $claimOutput[0]
+    }
+    # 2027-01-01：IDE 形态自动切到 Agent 视图后，旧 hwnd 会销毁、新 hwnd 出现。
+    # 重新枚举候选并把新窗口排进队首，最多切 2 次以防视图来回抖动死循环。
+    if ($result.Status -eq 'switch') {
+        $switchCount++
+        if ($switchCount -gt 2) {
+            Out-Json "pending" ("IDE 形态切换超过 2 次仍未进入 Agent 视图：" + $result.Detail)
+        }
+        [void](Log ("form-switch: " + $result.Detail + "，重新枚举候选窗口"))
+        Start-Sleep -Seconds 3
+        [void](Find-TargetWindow)
+        $processedHandles = @{}
+        $queuedHandles = @{}
+        $claimQueue = New-Object System.Collections.ArrayList
+        foreach ($cand2 in @($script:MainCandidates | Sort-Object Area -Descending)) {
+            if (-not $cand2 -or $queuedHandles.ContainsKey([string]$cand2.H)) { continue }
+            [void]$claimQueue.Add($cand2)
+            $queuedHandles[[string]$cand2.H] = $true
+        }
+        continue
     }
     # 2026-12-11：屏外路线失败后，按用户授权恢复窗口并切前台再试一次。
     # 只对 pending 生效（failed 多为窗口/环境问题，重试无意义）。

@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+POPUP_RULES = json.loads((ROOT / "scripts" / "popup_rules.json").read_text(encoding="utf-8"))
 LOGDIR = ROOT / "logs"
 OUTDIR = LOGDIR / "autoclaw_credits"
 _EXE_CANDIDATES = (
@@ -287,13 +288,38 @@ def main() -> int:
 
     lines = snap("g0_current")
     # 2026-12-12：AutoClaw2 打开即自动领取，首页会弹「每日签到 / 我知道了」；
-    # 这个浮层会挡住余额 chip 或让点击落到浮层上，先点掉再继续。
-    popup = next((ln for ln in lines if ln["text"].strip() == "我知道了"), None)
-    if popup:
-        log("dismiss daily check-in popup")
-        click(X + popup["x"] + popup["w"] / 2, Y + popup["y"] + popup["h"] / 2)
+    # 2027-01-01：统一走共享弹窗规则（popup_rules.json），只点明确关闭控件。
+    def dismiss_popup(cur: list[dict]) -> list[dict]:
+        marker = next((ln for ln in cur if any(re.search(mk, ln["text"])
+                      for mk in POPUP_RULES["markers"])
+                      and not any(re.search(ex, ln["text"]) for ex in POPUP_RULES["exclude"])),
+                      None)
+        if not marker:
+            return cur
+        close = None
+        for word in POPUP_RULES["close_words"]:
+            ln = next((l for l in cur if l["text"].strip() == word), None)
+            if ln:
+                if word in ("×", "✕") and (ln["x"] < W * 0.45 or ln["y"] < H * 0.03
+                                           or ln["y"] > marker["y"] + 150):
+                    continue
+                if ln["x"] > W * 0.95 and ln["y"] < H * 0.05:
+                    continue
+                close = (word, ln)
+                break
+        if not close:
+            return cur
+        log(f"dismiss popup '{marker['text'][:30]}' via '{close[0]}'")
+        ln = close[1]
+        click(X + ln["x"] + ln["w"] / 2, Y + ln["y"] + ln["h"] / 2)
         time.sleep(1.0)
-        lines = snap("g0d_dismiss")
+        return snap("g0d_dismiss")
+
+    for _ in range(2):
+        new_lines = dismiss_popup(lines)
+        if new_lines == lines:
+            break
+        lines = new_lines
     g0_lines = list(lines)  # 12-01 教训：滚动回顶后 OCR 可能丢 chip 行，保留首帧候选
     joined = "".join(ln["text"] for ln in lines)
     on_credits = credits_page(joined)

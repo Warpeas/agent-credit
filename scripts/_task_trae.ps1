@@ -48,8 +48,13 @@ if ($before -eq 0) {
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory (Split-Path -Parent $exe)
     $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+    # 2026-12-27：这里原来写 -ExecutionTimeLimit 10 分钟。本任务的 action 就是客户端
+    # exe，**任务寿命 == 客户端寿命**（下面注释解释了为什么不能退化成「包一层再退出」），
+    # 而 AllowHardTerminate 默认开启——于是拉起满 10 分钟时任务计划器会把整个 Trae
+    # 进程树硬杀：界面直接消失、没有崩溃弹窗、WER 里也没有记录。这正是「脚本拉起
+    # 一段时间后客户端崩溃退出」的来源。改成 0（PT0S = 不限时），生命周期交还客户端。
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
     Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings | Out-Null

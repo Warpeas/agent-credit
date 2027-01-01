@@ -55,6 +55,7 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "common_popup.ps1")
 $logPath = "$root\logs\ps1_qodercn.log"
 $shotPath = "$root\logs\_qoder_shot.png"
 function Log($m){ $s=(Get-Date -Format "HH:mm:ss")+" "+$m; try{[System.IO.File]::AppendAllText($logPath,$s+"`n",(New-Object System.Text.UTF8Encoding($false)))}catch{}; [Console]::Error.WriteLine($s) }
@@ -1219,6 +1220,19 @@ if (-not $claim -and $popupNow -and (Test-Claimed $script:text)) {
 }
 
 # 情况二：弹窗不在 -> 用户名 -> 权益中心 -> 弹窗（2026-10-16 改版后的新路径）
+if (-not $claim) {
+    # 2027-01-01：共享弹窗规则关闭非活动遮罩（活动弹窗词已在 popup_rules.json exclude，
+    # 绝不会把「专属活动权益 / 每天领 100 Credits」当成弹窗关掉）。
+    $popupHit = Find-PopupOverlay $script:words $t.W $t.H
+    if ($popupHit -and $popupHit.Close) {
+        Log ("popup-overlay: 共享规则关闭「" + $popupHit.Marker.text + "」via「" + $popupHit.Kind + "」")
+        [void](Click-At ([int]$popupHit.Close.x + [int]($popupHit.Close.w / 2)) ([int]$popupHit.Close.y + [int]($popupHit.Close.h / 2)))
+        Start-Sleep -Milliseconds 800
+        Grab-Frame $t
+        $popupNow = Test-CampaignPopup $script:text
+        if ($popupNow) { $claim = Find-BlackPill $script:bmp $t }
+    }
+}
 if (-not $claim) {
     if (-not $Offscreen -and -not (Ensure-Foreground $hwnd)) { Out-Json "pending" "无法确认 Qoder 处于前台（桌面有重叠窗口），为安全起见不点击" }
     # Esc 先关掉可能开着的「我的用量」等浮层（弹窗不在时 Esc 无副作用；实测浮层开着时第一击只会关掉浮层）

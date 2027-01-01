@@ -707,9 +707,16 @@ def _claim_lobsterai() -> tuple[bool, str, str]:
     """
     result_path = LOG_DIR / "lobsterai_claim.json"
     ok, detail = _run_elevated_ps1(SCRIPT_LOBSTERAI_OCR, result_path)
-    if ok:
-        return True, detail, _claim_state(result_path, ok)
+    # 2027-01-01：任何 ok 都必须过服务端明细复核。01:38 脚本点中促销按钮
+    # 「立即解锁」后以「领取按钮消失」判 ok，台账白记 +100（连签虚高），
+    # 服务端明细却没有当日发放记录。宁可 pending，不记一笔假的。
+    time.sleep(2)
     already, evidence = _lobsterai_already_today()
+    if ok:
+        if already:
+            return True, f"{detail}；{evidence}", _claim_state(result_path, ok)
+        trace.note(f"LobsterAI：脚本判已领取但{evidence}，按 pending 处理，不记入账")
+        return False, f"脚本判已领取但{evidence}，不记入账；请人工核对后重跑", "pending"
     if already:
         trace.note(f"LobsterAI：客户端脚本未复核成功（{detail}），但{evidence}，按已到账处理")
         return True, f"服务端明细确认今日已到账（{evidence}）；客户端脚本未复核成功：{detail}", "already"

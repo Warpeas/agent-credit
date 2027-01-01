@@ -26,6 +26,7 @@ Playwright/CDP：可见 Edge 窗口 + UIA 只做定位 + 共享输入层
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -41,6 +42,8 @@ from agent_credit import visible_input  # noqa: E402
 PROFILE = REPO / "data" / "webprofiles" / "xiaohuanxiong"
 URL = "https://xiaohuanxiong.com/work/home?lang=zh"
 TITLE = "小浣熊|xiaohuanxiong"
+# 共享弹窗规则（单一事实源，与所有 PS1 签到脚本同一份）
+POPUP_RULES = json.loads(Path(__file__).with_name("popup_rules.json").read_text(encoding="utf-8"))
 # 只认浏览器窗口：桌面客户端也叫「商汤小浣熊」，标题完全一样，靠进程名区分
 BROWSER_PROC = "msedge|chrome|quark|brave|vivaldi|firefox|360se|QQBrowser"
 DAILY = 300
@@ -149,6 +152,39 @@ def wait_for_page(timeout: int = 40) -> tuple[str, list[str]]:
         time.sleep(3)
 
 
+def popup_marker(text: str, names: list[str]) -> str | None:
+    """按共享规则找弹窗强标记；签到/活动控件词在 exclude 里排除。"""
+    for n in names + [text or ""]:
+        if not n:
+            continue
+        if any(re.search(ex, n) for ex in POPUP_RULES["exclude"]):
+            continue
+        if any(re.search(mk, n) for mk in POPUP_RULES["markers"]):
+            return n.strip()
+    return None
+
+
+def dismiss_popups(text: str, names: list[str]) -> tuple[str, list[str]]:
+    """关闭遮罩弹窗（共享规则：强标记 + 明确关闭控件），最多 2 轮。"""
+    for _ in range(2):
+        marker = popup_marker(text, names)
+        if not marker:
+            break
+        close = None
+        for word in POPUP_RULES["close_words"]:
+            hit = next((n.strip() for n in names if n.strip() == word), None)
+            if hit:
+                close = hit
+                break
+        if not close:
+            break
+        log(f"弹窗检测：关闭「{marker}」via「{close}」")
+        click(r"^" + re.escape(close) + r"$", r"领取|积分|账户|资源用量",
+              expect_seconds=8, wait=8)
+        text, names = snapshot()
+    return text, names
+
+
 def click(pattern: str, expect: str, expect_seconds: int = 15,
           wait: int = 20) -> tuple[bool, str, str]:
     """SendInput 点击一个控件，返回 (是否点成, 说明, 点击后的页面正文)。"""
@@ -182,6 +218,7 @@ def main() -> int:
         print("PANEL_FAIL: 打不开小浣熊网页窗口，人工检查", flush=True)
         _cleanup(proc)
         return 2
+    text, names = dismiss_popups(text, names)
 
     # 登录态：账户卡（可用积分/当前方案）/ 领取入口在就是登录；只有登录按钮才算失效。
     # 注意别把浏览器自身的「用户配置 1 个人资料，请登录」当成页面状态——只认整串等于
@@ -214,6 +251,7 @@ def main() -> int:
         text, names = snapshot()
         before = balance_of(text) if balance_of(text) is not None else before
 
+    text, names = dismiss_popups(text, names)
     if has(text, names, CLAIM_BTN) or has(text, names, PENDING):
         log("发现「今日积分待领取」，用真实 SendInput 点「领取积分」")
         ok, detail, after_text = click(

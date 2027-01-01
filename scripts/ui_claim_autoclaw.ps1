@@ -14,6 +14,7 @@ param(
     [int]$CardWaitSec = 90
 )
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "common_popup.ps1")
 $logPath = "$root\logs\ps1_autoclaw.log"
 function Log($m){ $s=(Get-Date -Format "HH:mm:ss")+" "+$m; try{[System.IO.File]::AppendAllText($logPath,$s+"`n",(New-Object System.Text.UTF8Encoding($false)))}catch{}; Write-Output $s }
 function Wait-InputQuiet([int]$QuietMs = 320, [int]$MaxWaitMs = 20000) {
@@ -996,6 +997,14 @@ function Close-AdOverlays {
     }
     try {
         $adLines = Get-OcrLines
+        # 2027-01-01：共享弹窗规则优先（只关「明确标记 + 明确关闭控件」的遮罩），
+        # 再保留原有纯关闭文案兜底。
+        $hit = Find-PopupOverlay $adLines $winW $winH
+        if ($hit -and $hit.Close) {
+            Log ("popup-overlay: 关闭「" + $hit.Marker.text + "」via「" + $hit.Kind + "」")
+            Click-At ([int]$hit.Close.x + [int]($hit.Close.w / 2)) ([int]$hit.Close.y + [int]($hit.Close.h / 2))
+            Start-Sleep -Milliseconds 800
+        }
         foreach ($kw in @("关闭", "跳过", "我知道了", "以后再说", "稍后再说")) {
             $cl = Find-Line $adLines $kw
             if ($cl) {

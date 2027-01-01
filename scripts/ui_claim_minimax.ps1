@@ -13,6 +13,7 @@ param(
     [bool]$Offscreen = $true
 )
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "common_popup.ps1")
 $logPath = "$root\logs\ps1_minimax.log"
 function Log($m){ $s=(Get-Date -Format "HH:mm:ss")+" "+$m; try{[System.IO.File]::AppendAllText($logPath,$s+"`n",(New-Object System.Text.UTF8Encoding($false)))}catch{}; Write-Output $s }
 function Wait-InputQuiet([int]$QuietMs = 320, [int]$MaxWaitMs = 20000) {
@@ -939,6 +940,7 @@ Log "step: 窗口已确认是 MiniMax，开始找签到卡"
 # Detect the ad, try ESC to dismiss, re-shoot; if it survives, fail safe
 # (pending, no click) instead of poking a stranger's pixels.
 function Test-AdPresent($ls) {
+    if (Find-PopupMarker $ls) { return $true }
     foreach ($l in $ls) {
         if ($l.text -match "双重福利|福利一|福利二|立即体验|国庆|首发上线") { return $true }
     }
@@ -1036,6 +1038,18 @@ $anchor = Find-Anchor $lines
 # close glyph near the top-right of the ad panel, then verify the panel is gone
 # before trusting any further click.
 function Dismiss-AdModal($ls) {
+    # 2027-01-01：共享弹窗规则优先（强标记 + 明确关闭控件），命中即点并复核；
+    # 失败再退回原有广告卡右上角像素候选。
+    $hit = Find-PopupOverlay $ls $winW $winH
+    if ($hit -and $hit.Close) {
+        $cx = [int]$hit.Close.x + [int]($hit.Close.w / 2)
+        $cy = [int]$hit.Close.y + [int]($hit.Close.h / 2)
+        Log ("popup-overlay: click shared close '" + $hit.Kind + "' @" + $cx + "," + $cy)
+        Click-At $cx $cy
+        Start-Sleep -Milliseconds 1300
+        $after = Get-OcrLinesSafe
+        if ($null -ne $after -and -not (Test-AdPresent $after)) { $script:lines = $after; return $true }
+    }
     $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
     foreach ($l in $ls) {
         if ($l.text -match "双重福利|福利一|福利二|首发上线|立即体验|国庆") {

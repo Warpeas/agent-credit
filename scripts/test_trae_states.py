@@ -31,7 +31,51 @@ PATTERN_VARS = (
     "RE_GRANTED", "RE_GRANTED2", "RE_OFFER", "RE_ALREADY", "RE_SIGNBTN",
     "RE_CARD_OFFER", "RE_CARD_CLAIMED",  # 2026-12-09 新版「每日签到」卡片
     "RE_CARD_FREE",  # 2026-12-23 免费用户档「免费用户签到得50积分」
+    "RE_IDE_FORM", "RE_AGENT_BTN", "RE_TRUST_MODAL", "RE_TRUST_BTN",  # 2027-01-01 形态切换
 )
+
+# 2027-01-01：形态识别 + IDE→Agent 切换按钮样本，来自当日真实 OCR dump
+# （logs/ocr_dump_trae.txt 的 09:53:35 trae-topbar-1 与 12-31 00:00:55 trae-home）。
+FORM_SAMPLES = [
+    (
+        "IDE-新界面",
+        2520, 1460,
+        [
+            ("IDE", 114, 41, 43, 21), ("资源管理器", 141, 133, 162, 33),
+            ("agent-credit", 351, 39, 165, 30), ("Agent/", 2000, 41, 114, 28),
+            ("TRAE", 1560, 146, 76, 24), ("Build With TRAE", 1200, 500, 300, 40),
+        ],
+        "ide", ("Agent/", 2057, 55),
+    ),
+    (
+        "Agent-首页",
+        3600, 2040,
+        [
+            ("TRAE", 32, 65, 90, 24), ("新建任务", 30, 110, 130, 30),
+            ("Yina", 72, 1970, 60, 24), ("免费", 130, 1970, 50, 24),
+            ("730", 3100, 65, 40, 24),
+        ],
+        "agent", None,
+    ),
+    (
+        "欢迎页",
+        2400, 1400,
+        [("打开文件夹", 400, 500, 180, 30), ("新建项目", 400, 560, 180, 30)],
+        "welcome", None,
+    ),
+    (
+        "更新页",
+        2400, 1400,
+        [("文件（F）", 20, 10, 80, 20), ("新版本就绪，重启打开", 800, 600, 300, 30)],
+        "update", None,
+    ),
+]
+
+TRUST_SAMPLES = [
+    (["是否信任这些文件夹？", "信任文件夹", "暂不信任"], "信任文件夹"),
+    (["是否信任这些文件夹？", "暂不信任"], "暂不信任"),
+    (["每日签到", "免费用户签到得50积分"], None),
+]
 
 # 卡片三态。lines 是 OCR 文本行；granted/offer/already 是 ps1 三个函数的期望返回值。
 SAMPLES = {
@@ -221,6 +265,46 @@ def find_card_title(lines: list[tuple], entry_y: int, win_w: int, p: dict[str, s
     return None
 
 
+def get_trae_form(lines: list[tuple], win_w: int, win_h: int, p: dict[str, str]) -> str:
+    """镜像 ps1 的 Get-TraeForm（顺序必须一致）。"""
+    for text, x, y, _w, _h in lines:
+        if y < int(win_h * 0.80) or x >= int(win_w * 0.35):
+            continue
+        if re.search(r"Yina|用户\s*\d+|免费|Free", text):
+            return "agent"
+    joined = " ".join(t[0] for t in lines)
+    if re.search(r"每日签到|每日领|立即签到", joined):
+        return "agent"
+    if re.search(r"打开文件夹|新建项目|最近打开|欢迎使用", joined):
+        return "welcome"
+    if re.search(r"新版本就绪|重启打开|重启以更新", joined):
+        return "update"
+    if re.search(r"文件\s*（F）|编辑\s*（E）|" + p["RE_IDE_FORM"], joined):
+        return "ide"
+    if re.search(r"Build With TRAE|新建任务|TRAE\s*宝", joined):
+        return "agent"
+    return "unknown"
+
+
+def find_agent_btn(lines: list[tuple], win_w: int, win_h: int, p: dict[str, str]):
+    """镜像 ps1 的 Invoke-IdeToAgentSwitch 按钮定位。"""
+    for text, x, y, w, h in lines:
+        if x < int(win_w * 0.60) or y > int(win_h * 0.12):
+            continue
+        if re.search(p["RE_AGENT_BTN"], text):
+            return (text, x + int(w / 2), y + int(h / 2))
+    return None
+
+
+def find_trust_btn(lines: list[str], p: dict[str, str]):
+    if not any(re.search(p["RE_TRUST_MODAL"], t) for t in lines):
+        return None
+    for t in lines:
+        if re.search(p["RE_TRUST_BTN"], t):
+            return t.strip()
+    return None
+
+
 def main() -> int:
     p = load_patterns()
     print(f"正则来源 {PS1.relative_to(ROOT)}")
@@ -263,6 +347,20 @@ def main() -> int:
         ok = got == want
         failed += 0 if ok else 1
         print(f"卡片标题锚 {name:<12} 命中={got!r} 期望={want!r}  {'ok' if ok else 'FAIL'}")
+
+    # 形态识别 + IDE→Agent 切换按钮（2027-01-01）
+    print()
+    for name, ww, hh, ls, want_form, want_btn in FORM_SAMPLES:
+        got_form = get_trae_form(ls, ww, hh, p)
+        got_btn = find_agent_btn(ls, ww, hh, p) if got_form == "ide" else None
+        ok = got_form == want_form and got_btn == want_btn
+        failed += 0 if ok else 1
+        print(f"形态识别 {name:<12} 形态={got_form:<8} 按钮={got_btn!r}  {'ok' if ok else f'FAIL 期望 {want_form}/{want_btn}'}")
+    for lines, want in TRUST_SAMPLES:
+        got = find_trust_btn(lines, p)
+        ok = got == want
+        failed += 0 if ok else 1
+        print(f"信任弹窗 {lines[0]:<18} 命中={got!r} 期望={want!r}  {'ok' if ok else 'FAIL'}")
 
     print()
     print("FAIL count =", failed)

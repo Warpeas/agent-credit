@@ -15,6 +15,7 @@ param(
     [bool]$Offscreen = $true
 )
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "common_popup.ps1")
 $ErrorActionPreference = "Stop"
 $logPath = "$root\logs\_lobsterai_log.txt"
 function Log($m){ $s=(Get-Date -Format "HH:mm:ss")+" "+$m; try{[System.IO.File]::AppendAllText($logPath,$s+"`n",(New-Object System.Text.UTF8Encoding($false)))}catch{}; Write-Output $s }
@@ -744,8 +745,9 @@ function Ensure-Foreground {
 # top-right (~69% width, ~27% height of the window, measured 2026-09-28).
 function Dismiss-Ads {
     $cap = Get-OcrLines ""
-    $adLine=$null
-    foreach($l in $cap){ if($l.text -match '新用户专享|立即解锁|自动续订|专享'){ if($null -eq $adLine -or $l.y -lt $adLine.y){ $adLine=$l } } }
+    # 2027-01-01：统一走共享弹窗规则（popup_rules.json），不再只认「新用户专享」。
+    $hit = Find-PopupOverlay $cap $winW $winH
+    $adLine = if ($hit) { $hit.Marker } else { $null }
     if(-not $adLine){ return $false }
     Log ("ad modal detected: "+$adLine.text)
     # 屏外模式下 SendKeys 的 ESC 会落到用户的前台窗口（方案甲：绝不打扰），
@@ -757,12 +759,17 @@ function Dismiss-Ads {
     }
     Start-Sleep -Milliseconds 1500
     $cap2 = Get-OcrLines ""
-    $still=$false
-    foreach($l in $cap2){ if($l.text -match '新用户专享|立即解锁|自动续订'){ $still=$true; break } }
-    if($still){
-        $cx=[int]($winW*0.690); $cy=[int]($winH*0.274)
-        Log ("ad persists, clicking X at "+$cx+","+$cy)
-        Click-At $cx $cy
+    if (Find-PopupMarker $cap2) {
+        if ($hit.Close) {
+            $cx = [int]$hit.Close.x + [int]($hit.Close.w / 2)
+            $cy = [int]$hit.Close.y + [int]($hit.Close.h / 2)
+            Log ("ad persists, clicking shared close control '" + $hit.Kind + "' at "+$cx+","+$cy)
+            Click-At $cx $cy
+        } else {
+            $cx=[int]($winW*0.690); $cy=[int]($winH*0.274)
+            Log ("ad persists, clicking X at "+$cx+","+$cy)
+            Click-At $cx $cy
+        }
         Start-Sleep -Milliseconds 1500
     }
     return $true
@@ -959,7 +966,10 @@ if($chip){
         $chipBtn=$null; $chipDone=$null
         foreach($l in $cap){
             if(-not $chipDone -and $l.text -match '今日已领|已领取|本期已完成'){ $chipDone=$l }
-            if(-not $chipBtn -and $l.text -match $ClaimBtnRe -and $l.text -notmatch '登录'){ $chipBtn=$l }
+            # 2027-01-01：这里原来只排除「登录」，放过了促销按钮「立即解锁」——
+            # 点它打开付费页后按钮消失，脚本误判已领取（01:38 假阳性实证）。
+            # 改走 Test-ClaimText 共用黑名单（解锁/订阅/升级/购买等）。
+            if(-not $chipBtn -and (Test-ClaimText $l.text)){ $chipBtn=$l }
         }
         if($chipDone){
             Log ("chip already: "+$chipDone.text); Close-LaunchedApp
@@ -976,8 +986,9 @@ if($chip){
                 $f = Get-OcrLines ""
                 $chipHit=$null; $btnGone=$true
                 foreach($l in $f){
-                    if($l.text -match $ClaimBtnRe -and $l.text -notmatch '登录'){ $btnGone=$false }
-                    if(-not $chipHit -and $l.text -match '今日已领|已领取|领取成功|成功'){ $chipHit=$l }
+                    if(Test-ClaimText $l.text){ $btnGone=$false }
+                    # 收窄弱判据：泛化「成功」会命中促销/弹窗文案，只认明确领取到账词。
+                    if(-not $chipHit -and $l.text -match '今日已领|已领取|领取成功|奖励到账'){ $chipHit=$l }
                 }
                 if($chipHit -or $btnGone){
                     $d = if($chipHit){ $chipHit.text } else { "chip 领取按钮消失，判定已领取" }

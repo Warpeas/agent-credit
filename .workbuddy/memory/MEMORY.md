@@ -89,6 +89,12 @@
 - ps1 侧 `ui_claim_{minimax,autoclaw,trae}.ps1` 顶部 Log() 写 `logs/ps1_<name>.log` + Write-Output；文件名对应 ui_claim.py:_ps1_log（LobsterAI 是 _lobsterai_log.txt）。
 - `credit.py` 入口 reconfigure UTF-8 + 行缓冲；`register-daily-task.ps1` 命令带 -u；手动跑 `credit checkin --hold N`。
 
+## 共享弹窗与形态（2027-01-01 拍板落地）
+- 主人定调：**不加补漏跑兜底任务**（不注册 `agent-credit-ui-retry`），只把 0 点那一条任务本身做扎实。
+- 弹窗规则单一事实源 `scripts/popup_rules.json`（markers / close_words / exclude），PS 侧 `scripts/common_popup.ps1` 的 `Find-PopupOverlay`/`Find-PopupMarker`，Python 侧 `web_claim_xiaohuanxiong.py` / `autoclaw_credits_ui_capture2.py` 直接读 JSON；回归 `scripts/test_popup_rules.py`。判据必须「强标记 + 明确关闭控件」，排除活动/签到控件与窗口系统关闭按钮；绝不模拟/绕过验证码。
+- Trae 形态自动切换：`ui_claim_trae.ps1` 的 `Get-TraeForm` 区分 ide/agent/welcome/update；IDE 态由 `Invoke-IdeToAgentSwitch` 点右上「Agent ↗」（$RE_AGENT_BTN）并处理「是否信任这些文件夹」，返回 status=switch 让外层重枚举窗口（上限 2 次）。根因：12-31 00:07 `trae_credit_sync` 的 `launched_with_repo_folder` 把客户端冷启动态改成 IDE 窗；回归 `scripts/test_trae_states.py` 含形态/按钮/信任弹窗样本。
+- LobsterAI：脚本判 ok 也必须过 `_lobsterai_already_today()` 服务端明细复核；chip 分支按钮筛选用 `Test-ClaimText` 黑名单（排除「立即解锁」等 promo）。
+
 ## 工程约定
 - 入库：项目资产入库；一次性改写脚本用完即删；运行期产物(账本/日志/截图) .gitignore；`.workbuddy/memory/*.md` 入库。
 - 提交前：凭据扫描 `scripts/test_leak_check.py`、检查生产脚本没 import `_` 草稿、审计残留；每次会话变更独立 commit。
